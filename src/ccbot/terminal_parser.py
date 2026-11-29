@@ -230,11 +230,31 @@ def is_bypass_warning(pane_text: str) -> bool:
 STATUS_SPINNERS = frozenset(["·", "✻", "✽", "✶", "✳", "✢"])
 
 
+# A prompt border that carries a session name, as background session views
+# draw it: ``──────── agent-name ─``.
+_RE_NAMED_BORDER = re.compile(r"─{2,} \S(?:.*\S)? ─+")
+
+
+def _is_chrome_separator(stripped: str) -> bool:
+    """Return True if a stripped pane line is Claude Code's prompt border.
+
+    Accepts a plain run of ``─`` (20+ chars) and the named border used by
+    background session views, which needs at least 10 ``─`` so prose like
+    ``── note ──`` never counts.
+    """
+    if len(stripped) < 20:
+        return False
+    if all(c == "─" for c in stripped):
+        return True
+    return bool(_RE_NAMED_BORDER.fullmatch(stripped)) and stripped.count("─") >= 10
+
+
 def parse_status_line(pane_text: str) -> str | None:
     """Extract the Claude Code status line from terminal output.
 
     The status line (spinner + working text) appears immediately above
-    the chrome separator (a full line of ``─`` characters).  We locate
+    the chrome separator (a full line of ``─`` characters, optionally with
+    a session name in it).  We locate
     the separator first, then check the line just above it — this avoids
     false positives from ``·`` bullets in Claude's regular output.
 
@@ -249,8 +269,7 @@ def parse_status_line(pane_text: str) -> str | None:
     chrome_idx: int | None = None
     search_start = max(0, len(lines) - 10)
     for i in range(search_start, len(lines)):
-        stripped = lines[i].strip()
-        if len(stripped) >= 20 and all(c == "─" for c in stripped):
+        if _is_chrome_separator(lines[i].strip()):
             chrome_idx = i
             break
 
@@ -288,8 +307,7 @@ def strip_pane_chrome(lines: list[str]) -> list[str]:
     """
     search_start = max(0, len(lines) - 10)
     for i in range(search_start, len(lines)):
-        stripped = lines[i].strip()
-        if len(stripped) >= 20 and all(c == "─" for c in stripped):
+        if _is_chrome_separator(lines[i].strip()):
             return lines[:i]
     return lines
 

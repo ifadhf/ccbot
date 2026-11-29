@@ -64,6 +64,44 @@ class TestParseStatusLine:
         assert parse_status_line(sample_pane_status_line) == "Reading file src/main.py"
 
 
+class TestNamedPromptBorder:
+    """Background session views put the session name into the prompt border."""
+
+    PANE = (
+        "Some output\n"
+        "✻ Working… (3s)\n"
+        "\n" + "─" * 60 + " agent-orchestrator ─\n"
+        "❯ \n" + "─" * 80 + "\n"
+        "  Opus 5.5 effort:high ctx:[----------] 3%\n"
+        "  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+    )
+
+    def test_status_above_named_border(self):
+        assert parse_status_line(self.PANE) == "Working… (3s)"
+
+    def test_strip_pane_chrome_from_named_border(self):
+        lines = self.PANE.split("\n")
+        assert strip_pane_chrome(lines) == ["Some output", "✻ Working… (3s)", ""]
+
+    def test_border_with_spaced_name(self):
+        pane = "✻ Thinking\n" + "─" * 40 + " nightly report job ─\n❯ \n"
+        assert parse_status_line(pane) == "Thinking"
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "── note ──",
+            "─" * 5 + " short ─",
+            "──── a heading in prose " + "x" * 20,
+            "─" * 9 + " name ─",
+        ],
+    )
+    def test_not_a_separator(self, line: str):
+        pane = "✻ Working\n" + line + "\n❯ \n"
+        assert parse_status_line(pane) is None
+        assert strip_pane_chrome(pane.split("\n")) == pane.split("\n")
+
+
 # ── extract_interactive_content ──────────────────────────────────────────
 
 
