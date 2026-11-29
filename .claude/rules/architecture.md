@@ -70,8 +70,11 @@
 Additional modules:
   screenshot.py       ─ Terminal text → PNG rendering (ANSI color, font fallback)
   transcribe.py       ─ Voice-to-text transcription via OpenAI API (gpt-4o-transcribe)
-  main.py             ─ CLI entry point
+  main.py             ─ CLI entry point (bot, hook, files, send-file, link)
   recovery.py         ─ Restore original topic conversations before startup cleanup
+  bg_jobs.py          ─ Live Claude background jobs (~/.claude/sessions) + window view check
+  bot_lock.py         ─ bot.lock flock: the bot holds it; `ccbot link` refuses while held
+  link.py             ─ `ccbot link`: bind a running background session to a new topic
   utils.py            ─ Shared utilities (ccbot_dir, atomic_write_json)
 
 Handler modules (handlers/):
@@ -83,6 +86,7 @@ Handler modules (handlers/):
   directory_browser.py─ Directory selection + session picker UI for new topics
   cleanup.py          ─ Topic state cleanup on close/delete
   callback_data.py    ─ Callback data constants
+  bg_guard.py         ─ Hold or reattach input for windows showing a background session
 
 State files (~/.ccbot/ or $CCBOT_DIR/):
   state.json         ─ bindings + window states + owners + offsets + recovery journal

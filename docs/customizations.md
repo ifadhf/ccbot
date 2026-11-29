@@ -1,6 +1,6 @@
 # CCBot customizations
 
-Version `0.1.0+custom.7` extends `ifadhf/ccbot` at
+Version `0.1.0+custom.8` extends `ifadhf/ccbot` at
 `f2019b96081a0a7aa75a4478a1ef97c7a26ca84f` (`local-patches`). It supports private
 groups for individual users and a shared group, with an independent Claude
 session for each named Telegram topic.
@@ -191,6 +191,9 @@ Previously closed or explicitly unbound topics are not resurrected from orphan
 window records or transcript files. Recovery requires a saved topic binding or
 pending recovery record; it never guesses the original topic from its name.
 
+A topic that showed a background session is resumed as a normal session; see
+[Background sessions](#background-sessions).
+
 If tmux disappears while the bot keeps running, the dispatch and polling paths
 preserve lost bindings before using new window IDs. Use `/recover` in each
 affected topic, or restart the bot later to retry all pending topics.
@@ -263,11 +266,91 @@ are delayed instead of lost:
 - At startup the bot keeps retrying its first Telegram request instead of
   exiting, and a failure to register the command menu no longer stops it.
 
+## Background sessions
+
+A topic can show a Claude Code background session (started with `claude --bg`,
+`/background`, or the left arrow on an empty prompt). The job runs in Claude's
+daemon, outside tmux; the topic window only shows it.
+
 A session moved to the background with `/background` stays in its tmux pane:
 Claude Code keeps the original interface there, parked on the background job
 (`parkedJobId` in `~/.claude/sessions/<pid>.json`). The hook maps the job to
 that pane, as it does for a pane running `claude attach <job>`, so a new
-session ID after `/clear` stays bound to its topic.
+session ID after `/clear` stays bound to its topic. Replies, `Stop`
+notifications and the working status line reach the topic like any other
+session; the status parser accepts the prompt border with the session name
+that background views draw.
+
+CCBot records the job a window shows (`bg_job_id` in `state.json`, filled from
+the live job whose session ID matches). Before it types a message, command,
+photo, voice transcript or picker-queued text into such a window, it checks
+what the window shows, because the viewer can leave the job:
+
+- Back at a shell (Ctrl+Z, or Escape in agent view): CCBot types
+  `claude attach <job>` into the shell, waits until the session is on screen,
+  delivers the message and posts a short note saying it reattached.
+- Claude's agent view, where Enter starts a new agent, or another session:
+  the message is held. The reply has a Reattach button that restarts the pane
+  (closing what it shows now) and runs `claude attach <job>`; resend after
+  that. Agent view is recognized by its prompt placeholder and footer.
+- The job is not running: the message is held with the same button.
+
+Windows that run their own session are never checked. The other-session check
+compares the pane title with the job's name, so it is skipped when
+`CLAUDE_CODE_DISABLE_TERMINAL_TITLE` is set; the agent view and shell checks
+still apply.
+
+`/unbind` detaches the topic and leaves the job running. `/kill` closes only
+the viewer window (and deletes the topic); the job keeps running in the
+daemon, so stop it with `claude stop <job>` when it is no longer needed. After
+a reboot, recovery resumes the conversation as a normal session in a new
+window; remove the stale job row with `claude rm <job>`.
+
+### Linking a running agent
+
+A background session that no topic shows yet can be linked to a new topic:
+
+```bash
+ccbot link --dry-run <job-id | session-id | name> [--name "Topic name"]
+systemctl --user stop ccbot
+ccbot link <job-id | session-id | name> [--name "Topic name"]
+systemctl --user start ccbot
+```
+
+`ccbot link` resolves the target with `claude agents --json` (job ID, session
+ID, a hex prefix of 8+ characters, an exact or case-insensitive name, or a
+unique part of a name). It refuses ambiguous targets and lists the candidates,
+interactive sessions (run `/background` in them first), jobs without a
+process, and sessions that a topic or a `ccbot` window already shows. It then
+opens a window in tmux session `ccbot` running `claude attach <job>`,
+registers it through the real `ccbot hook`, creates the forum topic with the
+bot's token and binds it through CCBot's state code. On failure it removes
+the window and session-map entry it created and deletes a topic it created
+(reported as `orphan_topic` if that fails). It prints one JSON object.
+
+Flags: `--name` sets the topic name (default: the session name, up to 128
+characters; the window name is cut to 64). `--topic` binds an existing topic
+instead of creating one; it must be known to CCBot and must not be bound to a
+live window (a dead binding or pending recovery is replaced and reported).
+`--chat-id` and `--user` pick the group and the routing user when CCBot's
+state does not determine them. `--dry-run` prints the plan without changing
+anything and works while the bot runs.
+
+The bot must be stopped for a real link because it keeps `state.json` in
+memory and would overwrite the new binding. The bot holds
+`$CCBOT_DIR/bot.lock` while it runs and `ccbot link` refuses to start while
+the lock is held. A bot older than this version holds no lock, so stop it
+anyway.
+
+The `ccbot-link` Claude Code skill wraps these steps (dry run, stop, backup,
+link, start, verify). Install it as a copy:
+
+```bash
+install -D -m 644 docs/skills/ccbot-link/SKILL.md ~/.claude/skills/ccbot-link/SKILL.md
+```
+
+Then run `/ccbot-link <target>` in Claude Code. The skill is user-invoked
+only.
 
 ## Notification mentions
 
@@ -341,11 +424,16 @@ notification mention per topic (delete, edit fallback, late sends, concurrent
 hooks, retrying transient cleanup failures, and the opt-out flag), and the
 permission mode step (flag off unchanged, Normal and Bypass launches, stale and
 foreign buttons, the held first message, persistence and recovery in the same
-mode). Recovery tests cover cold
+mode), and background sessions (job lookup that skips spare and dead
+processes, the window view matrix, agent view detection from a sanitized pane,
+auto-reattach from a shell, held input and the Reattach button, `bot.lock`,
+and `ccbot link` resolution, planning, rollback and dry run). Recovery tests
+cover cold
 startup, bot crashes during launch, reused IDs, failed topics, and retained
 owners and offsets. An integration test uses a unique tmux socket and a fake
 Claude CLI that invokes the real hook, then destroys only that test server to
-simulate a reboot. Telegram transport is mocked; the suite does not send real
+simulate a reboot; another checks that respawning a pane keeps its window ID.
+Telegram transport is mocked; the suite does not send real
 messages or attachments. Live Claude resume and an actual VM reboot have not
 been exercised for this development update, and Claude's one-time Bypass
 warning dialog has not been verified by hand.
