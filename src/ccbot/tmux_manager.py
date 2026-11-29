@@ -52,6 +52,12 @@ def build_claude_command(
     return " ".join(parts)
 
 
+def _tmux_literal(name: str) -> str:
+    """Escape a window name for `new-window -n` / `rename-window`, which
+    expand tmux formats: `#` must be written `##` to stay literal."""
+    return name.replace("#", "##")
+
+
 @dataclass
 class TmuxWindow:
     """Information about a tmux window."""
@@ -394,7 +400,7 @@ class TmuxManager:
                 window = session.windows.get(window_id=window_id)
                 if not window:
                     return False
-                window.rename_window(new_name)
+                window.rename_window(_tmux_literal(new_name))
                 logger.info("Renamed window %s to '%s'", window_id, new_name)
                 return True
             except Exception as e:
@@ -525,7 +531,7 @@ class TmuxManager:
                     window_name=(
                         f"__ccbot_recovery_{recovery_token}"
                         if recovery_token
-                        else final_window_name
+                        else _tmux_literal(final_window_name)
                     ),
                     start_directory=str(path),
                     # The identifiable window and its resume command are one
@@ -544,7 +550,7 @@ class TmuxManager:
                 window.set_option("allow-rename", "off")
                 if recovery_token:
                     window.set_option("@ccbot-recovery-token", recovery_token)
-                    window.rename_window(final_window_name)
+                    window.rename_window(_tmux_literal(final_window_name))
 
                 # Start Claude Code if requested
                 if start_claude and not recovery_token:

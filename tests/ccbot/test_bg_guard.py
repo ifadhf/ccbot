@@ -323,3 +323,111 @@ async def test_reattach_failure_reports_reason(env):
     text = bg_guard.safe_edit.call_args.args[1]
     assert text.startswith("Reattach failed: claude attach did not start.")
     assert "/unbind" in text
+
+
+# ── Review fixes ──────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_usage_command_is_held_in_agent_view(env):
+    env.windows["@11"].pane_title = "3 awaiting input · claude agents"
+    env.panes["@11"] = "❯ describe a task for a new session\n"
+    await bot_module.usage_command(make_update("/usage"), make_context())
+    env.tmux.send_keys.assert_not_awaited()
+    assert button_data(held_markup(env)) == "bg:ra:@11"
+
+
+@pytest.mark.asyncio
+async def test_usage_command_runs_when_on_screen(env, monkeypatch):
+    monkeypatch.setattr(bot_module.asyncio, "sleep", AsyncMock())
+    await bot_module.usage_command(make_update("/usage"), make_context())
+    assert ("keys", "@11", "/usage") in env.events
+
+
+@pytest.mark.asyncio
+async def test_window_changing_before_send_is_held(env):
+    async def drift(*args, **kwargs):
+        env.windows["@11"].pane_title = "✳ another-agent"
+
+    bot_module.enqueue_status_update.side_effect = drift
+    await bot_module.text_handler(make_update("hi"), make_context())
+    assert sent(env) == []
+    assert button_data(held_markup(env)) == "bg:ra:@11"
+
+
+@pytest.mark.asyncio
+async def test_shell_before_send_is_held_without_second_reattach(env):
+    async def drift(*args, **kwargs):
+        env.windows["@11"].pane_current_command = "zsh"
+
+    bot_module.enqueue_status_update.side_effect = drift
+    await bot_module.text_handler(make_update("hi"), make_context())
+    assert env.events == []
+    assert bg_guard.safe_reply.await_count == 1
+    assert "back at a shell" in bg_guard.safe_reply.call_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_auto_reattach_posts_one_note(env):
+    env.windows["@11"].pane_current_command = "zsh"
+    await bot_module.text_handler(make_update("hi"), make_context())
+    assert sent(env) == ["hi"]
+    assert bg_guard.safe_reply.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_photo_rechecks_window_before_send(env, monkeypatch):
+    monkeypatch.setattr(bot_module, "_IMAGES_DIR", __import__("pathlib").Path("/tmp"))
+    update = make_update()
+    update.message.caption = ""
+    photo = MagicMock()
+    photo.file_unique_id = "u1"
+
+    async def download(path):
+        env.windows["@11"].pane_title = "✳ another-agent"
+
+    tg_file = MagicMock()
+    tg_file.download_to_drive = AsyncMock(side_effect=download)
+    photo.get_file = AsyncMock(return_value=tg_file)
+    update.message.photo = [photo]
+    monkeypatch.setattr(bot_module, "clear_status_msg_info", lambda *a: None)
+    await bot_module.photo_handler(update, make_context())
+    assert sent(env) == []
+    assert button_data(held_markup(env)) == "bg:ra:@11"
+
+
+@pytest.mark.asyncio
+async def test_uncapturable_pane_is_held(env):
+    env.panes["@11"] = None  # type: ignore[assignment]
+    await bot_module.text_handler(make_update("hi"), make_context())
+    assert env.events == []
+    assert "agent view or another session" in bg_guard.safe_reply.call_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_stale_reattach_button_does_not_respawn(env):
+    await bot_module.callback_handler(make_callback("bg:ra:@11"), make_context())
+    assert env.events == []
+    assert "Reattached to 'agent-x'" in bg_guard.safe_edit.call_args.args[1]
+
+
+def test_reattach_wait_is_bounded():
+    # Updates are handled one at a time, so a reattach must not stall long.
+    assert bg_guard.REATTACH_TIMEOUT <= 10
+
+
+@pytest.mark.asyncio
+async def test_job_lookups_run_off_the_event_loop(env, monkeypatch):
+    import threading
+
+    threads: list[str] = []
+    real = bg_guard.find_live_job
+
+    def spy(**kwargs):
+        threads.append(threading.current_thread().name)
+        return real(**kwargs)
+
+    monkeypatch.setattr(bg_guard, "find_live_job", spy)
+    env.windows["@11"].pane_title = "✳ another-agent"
+    await bot_module.text_handler(make_update("hi"), make_context())
+    assert threads and threading.main_thread().name not in threads

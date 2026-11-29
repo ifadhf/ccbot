@@ -36,7 +36,7 @@ def main() -> None:
         # Reject anything else: silently falling through to "start the bot"
         # means a typo (or `ccbot --help`) launches a second bot instance
         # that races the real one for Telegram updates.
-        usage = "Usage: ccbot        start the Telegram bot\n       ccbot hook   run Claude Code hooks\n       ccbot files   show this topic's inbox/outbox\n       ccbot send-file PATH [--caption TEXT]   upload to this topic\n       ccbot link TARGET [--name NAME] [--topic ID] [--dry-run]   bind a background session to a topic"
+        usage = "Usage: ccbot        start the Telegram bot\n       ccbot hook   run Claude Code hooks\n       ccbot files   show this topic's inbox/outbox\n       ccbot send-file PATH [--caption TEXT]   upload to this topic\n       ccbot link TARGET [--name NAME] [--topic ID] [--chat-id ID] [--user ID] [--dry-run]   bind a background session to a topic"
         if sys.argv[1] in ("-h", "--help"):
             print(usage)
             return

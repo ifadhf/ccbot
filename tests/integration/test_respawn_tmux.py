@@ -41,3 +41,27 @@ async def test_respawn_keeps_window_id_and_starts_a_shell(tmp_path):
         assert not await tmux.respawn_pane("@999", str(tmp_path))
     finally:
         server.kill()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux is unavailable")
+async def test_window_names_keep_hash_literal(tmp_path):
+    socket_name = "ccbot-names-test-" + uuid.uuid4().hex
+    server = libtmux.Server(socket_name=socket_name, config_file="/dev/null")
+    try:
+        server.new_session(session_name="ccbot", window_name="__main__")
+        tmux = TmuxManager("ccbot")
+        tmux._server = server
+        ok, _, name, wid = await tmux.create_window(
+            str(tmp_path), "issue #12 ##x #{session_name}", start_claude=False
+        )
+        assert ok
+        assert name == "issue #12 ##x #{session_name}"
+        w = await tmux.find_window_by_id(wid)
+        assert w is not None and w.window_name == name
+        assert await tmux.rename_window(wid, "renamed #3")
+        w = await tmux.find_window_by_id(wid)
+        assert w is not None and w.window_name == "renamed #3"
+    finally:
+        server.kill()

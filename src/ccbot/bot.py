@@ -743,6 +743,9 @@ async def usage_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await safe_reply(update.message, f"Window '{wid}' no longer exists.")
         return
 
+    # Typing /usage + Enter into Claude's agent view would start a new agent.
+    if await hold_if_off_screen(update.message, wid):
+        return
     # Send /usage command to Claude Code TUI
     await tmux_manager.send_keys(w.window_id, "/usage")
     # Wait for the modal to render
@@ -1084,6 +1087,9 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         logger.warning("send_action(TYPING) failed, continuing to injection: %s", e)
     clear_status_msg_info(route_id, thread_id)
 
+    # The download took time; check the window again right before typing.
+    if await hold_if_off_screen(update.message, wid, reattach_shell=False):
+        return
     success, message = await session_manager.send_to_window(wid, text_to_send)
     if not success:
         await safe_reply(update.message, f"❌ {message}")
@@ -1174,6 +1180,9 @@ async def voice_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         logger.warning("send_action(TYPING) failed, continuing to injection: %s", e)
     clear_status_msg_info(route_id, thread_id)
 
+    # Download and transcription took time; check the window again.
+    if await hold_if_off_screen(update.message, wid, reattach_shell=False):
+        return
     success, message = await session_manager.send_to_window(wid, text)
     if not success:
         await safe_reply(update.message, f"❌ {message}")
@@ -1563,6 +1572,10 @@ async def text_handler(
     except Exception as e:
         logger.warning("interactive-UI precheck failed, continuing to injection: %s", e)
 
+    # The steps above await the network and tmux; check the window again
+    # right before typing (no tmux calls for windows without a bg job).
+    if await hold_if_off_screen(update.message, wid, reattach_shell=False):
+        return
     success, message = await session_manager.send_to_window(wid, text)
     if not success:
         await safe_reply(update.message, f"❌ {message}")

@@ -311,11 +311,12 @@ class FakeDeps(LinkDeps):
     def run_hook(self, pane_id, session_id, cwd):
         assert pane_id == "%20"
         if not self.hook_ok:
-            return
+            return "hook exit 1: Cannot determine tmux window"
         path = config.session_map_file
         data = json.loads(path.read_text()) if path.exists() else {}
         data["ccbot:@20"] = {"session_id": session_id, "cwd": cwd, "window_name": "n"}
         path.write_text(json.dumps(data))
+        return "hook exit 0"
 
     async def create_topic(self, chat_id, name):
         if self.fail_topic:
@@ -380,8 +381,9 @@ async def test_rollback_when_topic_creation_fails(manager) -> None:
 @pytest.mark.asyncio
 async def test_rollback_when_hook_does_not_register(manager) -> None:
     deps = FakeDeps(manager, hook_ok=False)
-    with pytest.raises(LinkError, match="did not register"):
+    with pytest.raises(LinkError, match="did not register") as err:
         await link.run_link(args(JOB), manager, deps, config)
+    assert "hook exit 1: Cannot determine tmux window" in str(err.value)
     assert deps.killed == ["@20"]
     assert deps.topics == []
 
@@ -463,3 +465,51 @@ def test_usage_error_exits_2(capsys) -> None:
     code, out = _run_main(["--topic", "abc"], capsys)
     assert code == 2
     assert "error" in out
+
+
+@pytest.mark.asyncio
+async def test_rollback_continues_after_a_failed_step(manager) -> None:
+    deps = FakeDeps(manager, fail_topic=False)
+
+    async def broken_kill(wid):
+        raise RuntimeError("tmux gone")
+
+    async def failing_post_bind(chat_id, name):
+        deps.topics.append((chat_id, name))
+        return 77
+
+    deps.tmux.kill_window = broken_kill
+    deps.create_topic = failing_post_bind  # type: ignore[method-assign]
+    original_bind = manager.bind_thread
+
+    def bind_fails(*a, **k):
+        raise ValueError("bind failed")
+
+    manager.bind_thread = bind_fails  # type: ignore[method-assign]
+    try:
+        with pytest.raises(LinkError) as err:
+            await link.run_link(args(JOB), manager, deps, config)
+    finally:
+        manager.bind_thread = original_bind  # type: ignore[method-assign]
+    extra = err.value.extra
+    assert extra["orphan_window"] == "@20"
+    assert any("tmux gone" in e for e in extra["rollback_errors"])
+    # Later steps still ran: map entry dropped, topic deleted, records gone.
+    assert "ccbot:@20" not in json.loads(config.session_map_file.read_text())
+    assert deps.deleted == [(CHAT, 77)]
+    assert f"{CHAT}:77" not in manager.group_chat_ids
+    assert "@20" not in manager.window_states
+
+
+@pytest.mark.asyncio
+async def test_interrupt_still_rolls_back(manager) -> None:
+    deps = FakeDeps(manager)
+
+    async def interrupted(chat_id, name):
+        raise KeyboardInterrupt
+
+    deps.create_topic = interrupted  # type: ignore[method-assign]
+    with pytest.raises(KeyboardInterrupt):
+        await link.run_link(args(JOB), manager, deps, config)
+    assert deps.killed == ["@20"]
+    assert "ccbot:@20" not in json.loads(config.session_map_file.read_text())

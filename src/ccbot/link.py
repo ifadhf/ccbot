@@ -390,7 +390,8 @@ class LinkDeps:
             allowed_users=set(cfg.allowed_users),
         )
 
-    def run_hook(self, pane_id: str, session_id: str, cwd: str) -> None:
+    def run_hook(self, pane_id: str, session_id: str, cwd: str) -> str:
+        """Run the real SessionStart hook for pane_id; return a short outcome."""
         from .hook import _find_ccbot_path
 
         payload = {
@@ -398,14 +399,19 @@ class LinkDeps:
             "session_id": session_id,
             "cwd": cwd,
         }
-        subprocess.run(
-            [_find_ccbot_path(), "hook"],
-            input=json.dumps(payload),
-            env={**os.environ, "TMUX_PANE": pane_id},
-            capture_output=True,
-            text=True,
-            timeout=HOOK_TIMEOUT,
-        )
+        try:
+            result = subprocess.run(
+                [_find_ccbot_path(), "hook"],
+                input=json.dumps(payload),
+                env={**os.environ, "TMUX_PANE": pane_id},
+                capture_output=True,
+                text=True,
+                timeout=HOOK_TIMEOUT,
+            )
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"hook failed to run: {type(e).__name__}: {e}"
+        tail = " | ".join(result.stderr.strip().splitlines()[-3:])[-300:]
+        return f"hook exit {result.returncode}" + (f": {tail}" if tail else "")
 
     async def create_topic(self, chat_id: int, name: str) -> int:
         from telegram import Bot
@@ -495,10 +501,13 @@ async def apply_link(manager: "SessionManager", plan: dict, deps: LinkDeps) -> d
         window = await _wait_for_attach(deps, wid, target["name"])
         if not window.pane_id:
             raise LinkError("Could not read the new window's pane id")
-        await asyncio.to_thread(deps.run_hook, window.pane_id, sid, cwd)
+        hook_outcome = await asyncio.to_thread(deps.run_hook, window.pane_id, sid, cwd)
         entry = _read_map(config.session_map_file).get(map_key)
         if not isinstance(entry, dict) or entry.get("session_id") != sid:
-            raise LinkError(f"ccbot hook did not register {map_key} for session {sid}")
+            raise LinkError(
+                f"ccbot hook did not register {map_key} for session {sid}"
+                + (f" ({hook_outcome})" if hook_outcome else "")
+            )
 
         if thread_id is None:
             thread_id = await deps.create_topic(chat_id, plan["topic"]["name"])
@@ -513,12 +522,15 @@ async def apply_link(manager: "SessionManager", plan: dict, deps: LinkDeps) -> d
         if plan["replaces"] is not None:
             manager.unbind_thread(route_id, thread_id)
         manager.bind_thread(route_id, thread_id, wid, window_name)
-    except Exception as exc:
+    except BaseException as exc:
+        # Also on Ctrl+C or cancellation: undo first, then let it propagate.
         result = await _rollback(
             manager, deps, wid, map_key, chat_id, route_id, thread_id, created_topic
         )
         if isinstance(exc, LinkError):
             exc.extra.update(result)
+            raise
+        if not isinstance(exc, Exception):
             raise
         raise LinkError(f"{type(exc).__name__}: {exc}", **result) from exc
 
@@ -561,30 +573,53 @@ async def _rollback(
     thread_id: int | None,
     created_topic: bool,
 ) -> dict:
-    """Undo what apply_link created; return what could not be undone."""
+    """Undo what apply_link created; return what could not be undone.
+
+    Each step runs on its own, so one failure does not skip the rest.
+    """
     leftovers: dict[str, Any] = {"rolled_back": True}
-    if wid:
+    errors: list[str] = []
+
+    async def step(label: str, action: Any) -> bool:
+        try:
+            result = action()
+            if asyncio.iscoroutine(result):
+                result = await result
+            return result is not False
+        except Exception as e:
+            errors.append(f"{label}: {type(e).__name__}: {_scrub(str(e), deps.token)}")
+            return False
+
+    def drop_state() -> None:
         for route, tid, bound in list(manager.iter_thread_bindings()):
             if bound == wid:
                 manager.unbind_thread(route, tid)
         if manager.window_states.pop(wid, None) is not None:
             manager._save_state()
-        if not await deps.tmux.kill_window(wid):
-            leftovers["orphan_window"] = wid
-    if map_key:
 
-        def drop(session_map: dict[str, dict]) -> bool:
-            return session_map.pop(map_key, None) is not None
+    def drop_map_entry() -> bool:
+        manager._mutate_session_map_locked(
+            lambda session_map: session_map.pop(map_key, None) is not None
+        )
+        return True
 
-        await asyncio.to_thread(manager._mutate_session_map_locked, drop)
-    if created_topic and thread_id is not None:
+    def drop_topic_records() -> None:
         manager.topic_owners.pop(f"{chat_id}:{thread_id}", None)
         manager.group_chat_ids.pop(f"{route_id}:{thread_id}", None)
         manager._save_state()
-        try:
-            await deps.delete_topic(chat_id, thread_id)
-        except Exception:
+
+    if wid:
+        await step("state", drop_state)
+        if not await step("window", lambda: deps.tmux.kill_window(wid)):
+            leftovers["orphan_window"] = wid
+    if map_key:
+        await step("session_map", lambda: asyncio.to_thread(drop_map_entry))
+    if created_topic and thread_id is not None:
+        await step("topic records", drop_topic_records)
+        if not await step("topic", lambda: deps.delete_topic(chat_id, thread_id)):
             leftovers["orphan_topic"] = {"chat_id": chat_id, "thread_id": thread_id}
+    if errors:
+        leftovers["rollback_errors"] = errors
     return leftovers
 
 

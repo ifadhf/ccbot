@@ -462,29 +462,38 @@ class TestBgJobIdForWindow:
         )
         return interactive
 
-    def test_unknown_window(self, mgr: SessionManager, jobs) -> None:
-        assert mgr.bg_job_id_for_window("@1") == ""
+    @pytest.mark.asyncio
+    async def test_unknown_window(self, mgr: SessionManager, jobs) -> None:
+        assert await mgr.bg_job_id_for_window("@1") == ""
         mgr.window_states["@1"] = WindowState()
-        assert mgr.bg_job_id_for_window("@1") == ""
+        assert await mgr.bg_job_id_for_window("@1") == ""
 
-    def test_lazy_fill_persists(self, mgr: SessionManager, jobs, monkeypatch) -> None:
+    @pytest.mark.asyncio
+    async def test_lazy_fill_persists(
+        self, mgr: SessionManager, jobs, monkeypatch
+    ) -> None:
         saves: list[int] = []
         monkeypatch.setattr(SessionManager, "_save_state", lambda self: saves.append(1))
         mgr.window_states["@1"] = WindowState("sid-bg", "/w")
-        assert mgr.bg_job_id_for_window("@1") == "45b698c5"
+        assert await mgr.bg_job_id_for_window("@1") == "45b698c5"
         assert mgr.window_states["@1"].bg_job_id == "45b698c5"
         assert saves == [1]
 
-    def test_persisted_id_used_without_lookup(self, mgr: SessionManager, jobs) -> None:
+    @pytest.mark.asyncio
+    async def test_persisted_id_used_without_lookup(
+        self, mgr: SessionManager, jobs
+    ) -> None:
         mgr.window_states["@1"] = WindowState("sid-old", "/w", bg_job_id="aaaaaaaa")
-        assert mgr.bg_job_id_for_window("@1") == "aaaaaaaa"
+        assert await mgr.bg_job_id_for_window("@1") == "aaaaaaaa"
 
-    def test_normal_session_has_no_job(self, mgr: SessionManager, jobs) -> None:
+    @pytest.mark.asyncio
+    async def test_normal_session_has_no_job(self, mgr: SessionManager, jobs) -> None:
         mgr.window_states["@1"] = WindowState("sid-normal", "/w")
-        assert mgr.bg_job_id_for_window("@1") == ""
+        assert await mgr.bg_job_id_for_window("@1") == ""
 
-    def test_live_interactive_clears(self, mgr: SessionManager, jobs) -> None:
+    @pytest.mark.asyncio
+    async def test_live_interactive_clears(self, mgr: SessionManager, jobs) -> None:
         jobs.add("sid-bg")
         mgr.window_states["@1"] = WindowState("sid-bg", "/w", bg_job_id="45b698c5")
-        assert mgr.bg_job_id_for_window("@1") == ""
+        assert await mgr.bg_job_id_for_window("@1") == ""
         assert mgr.window_states["@1"].bg_job_id == ""

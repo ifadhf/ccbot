@@ -28,7 +28,7 @@ from telegram import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, 
 from ..bg_jobs import JOB_ID_RE, BgJob, attach_command, find_live_job, is_shell
 from ..bg_jobs import view_state as classify_view
 from ..config import config
-from ..session import session_manager
+from ..session import WindowState, session_manager
 from ..terminal_parser import is_agent_view
 from ..tmux_manager import tmux_manager
 from .callback_data import CB_BG_REATTACH
@@ -42,7 +42,7 @@ RECHECK_DELAY = 1.0
 # Reattach: pause after respawning, poll interval and total wait for "ok".
 RESPAWN_SETTLE = 0.5
 REATTACH_POLL = 0.5
-REATTACH_TIMEOUT = 15.0
+REATTACH_TIMEOUT = 10.0
 
 _reattach_locks: dict[str, asyncio.Lock] = {}
 
@@ -66,15 +66,16 @@ class ReattachResult:
 
 async def _observe(window_id: str, job_id: str) -> tuple[str, BgJob | None]:
     """Classify the window once. A missing window counts as "ok" here:
-    the caller's own send path reports it."""
-    job = find_live_job(job_id=job_id)
+    the caller's own send path reports it. A pane that cannot be captured
+    counts as "other": typing blind into it is not safe."""
+    job = await asyncio.to_thread(find_live_job, job_id=job_id)
     w = await tmux_manager.find_window_by_id(window_id)
     if w is None:
         return "ok", job
     agent_view = False
     if job is not None and not is_shell(w.pane_current_command):
         pane = await tmux_manager.capture_pane(window_id)
-        agent_view = bool(pane) and is_agent_view(pane or "")
+        agent_view = pane is None or is_agent_view(pane)
     state = classify_view(
         w.pane_current_command, w.pane_title, job, agent_view=agent_view
     )
@@ -83,7 +84,7 @@ async def _observe(window_id: str, job_id: str) -> tuple[str, BgJob | None]:
 
 async def check_bound_window(window_id: str) -> GuardResult:
     """Check what a topic window shows before typing into it."""
-    job_id = session_manager.bg_job_id_for_window(window_id)
+    job_id = await session_manager.bg_job_id_for_window(window_id)
     if not job_id:
         return GuardResult("", "ok", None)
     state, job = await _observe(window_id, job_id)
@@ -131,18 +132,22 @@ def hold_text(state: str, name: str, job_id: str) -> str:
     )
 
 
-async def guard_window(window_id: str) -> tuple[bool, str]:
+async def guard_window(
+    window_id: str, *, reattach_shell: bool = True
+) -> tuple[bool, str]:
     """Check a bound window and reattach from a shell.
 
     Returns (hold, notice): hold=True means do not type into the window and
     show notice with reattach_keyboard(); hold=False with a notice means the
-    window was reattached and the input may go through.
+    window was reattached and the input may go through. With
+    reattach_shell=False (the last check right before typing) a shell is
+    held instead, so one message never triggers two reattaches or notes.
     """
     result = await check_bound_window(window_id)
     if result.state == "ok":
         return False, ""
     name = _name(result.job, window_id)
-    if result.state == "shell":
+    if result.state == "shell" and reattach_shell:
         attached = await reattach(window_id)
         if attached.ok:
             return False, (
@@ -158,9 +163,16 @@ async def guard_window(window_id: str) -> tuple[bool, str]:
     return True, hold_text(result.state, name, result.job_id)
 
 
-async def hold_if_off_screen(message: Message, window_id: str) -> bool:
-    """Return True (and reply) when input for window_id must be held."""
-    hold, notice = await guard_window(window_id)
+async def hold_if_off_screen(
+    message: Message, window_id: str, *, reattach_shell: bool = True
+) -> bool:
+    """Return True (and reply) when input for window_id must be held.
+
+    Handlers call it once after resolving the window and, when they await
+    other work before typing, again with reattach_shell=False right before
+    the send (cheap for normal windows: no job, no tmux calls).
+    """
+    hold, notice = await guard_window(window_id, reattach_shell=reattach_shell)
     if hold:
         logger.info("Held input for %s: background session off screen", window_id)
         await safe_reply(message, notice, reply_markup=reattach_keyboard(window_id))
@@ -181,7 +193,7 @@ async def reattach(window_id: str) -> ReattachResult:
     lock = _reattach_locks.setdefault(window_id, asyncio.Lock())
     async with lock:
         ws = session_manager.window_states.get(window_id)
-        job_id = session_manager.bg_job_id_for_window(window_id)
+        job_id = await session_manager.bg_job_id_for_window(window_id)
         display = session_manager.get_display_name(window_id)
         if ws is None or not JOB_ID_RE.fullmatch(job_id):
             return ReattachResult(
@@ -194,8 +206,11 @@ async def reattach(window_id: str) -> ReattachResult:
         w = await tmux_manager.find_window_by_id(window_id)
         if w is None:
             return ReattachResult(False, "the window no longer exists", job_id, display)
-        job = find_live_job(job_id=job_id)
+        state, job = await _observe(window_id, job_id)
         name = job.name if job is not None and job.name else display
+        if state == "ok" and job is not None:
+            # A stale button, or another tap already reattached: nothing to do.
+            return await _finish_reattach(window_id, ws, job_id, job, display)
 
         if not is_shell(w.pane_current_command):
             if not await tmux_manager.respawn_pane(window_id, ws.cwd or w.cwd):
@@ -220,17 +235,23 @@ async def reattach(window_id: str) -> ReattachResult:
                 return ReattachResult(False, reason, job_id, name)
             await asyncio.sleep(REATTACH_POLL)
 
-        name = job.name or display
-        if job.session_id != ws.session_id:
-            await session_manager.override_session_map_entry(
-                window_id, job.session_id, job.cwd, display
-            )
-            ws.session_id = job.session_id
-            ws.cwd = job.cwd or ws.cwd
-        ws.bg_job_id = job_id
-        session_manager._save_state()
-        logger.info("Reattached background job %s in %s", job_id, window_id)
-        return ReattachResult(True, "", job_id, name)
+        return await _finish_reattach(window_id, ws, job_id, job, display)
+
+
+async def _finish_reattach(
+    window_id: str, ws: WindowState, job_id: str, job: BgJob, display: str
+) -> ReattachResult:
+    """Point session_map and the window state at the job's current session."""
+    if job.session_id != ws.session_id:
+        await session_manager.override_session_map_entry(
+            window_id, job.session_id, job.cwd, display
+        )
+        ws.session_id = job.session_id
+        ws.cwd = job.cwd or ws.cwd
+    ws.bg_job_id = job_id
+    session_manager._save_state()
+    logger.info("Background job %s is on screen in %s", job_id, window_id)
+    return ReattachResult(True, "", job_id, job.name or display)
 
 
 async def handle_reattach_callback(

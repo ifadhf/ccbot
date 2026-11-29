@@ -834,25 +834,32 @@ class SessionManager:
             self.window_states[window_id] = WindowState()
         return self.window_states[window_id]
 
-    def bg_job_id_for_window(self, window_id: str) -> str:
+    async def bg_job_id_for_window(self, window_id: str) -> str:
         """Return the background job a window shows, or "" for a normal session.
 
         Uses the persisted job id; fills it lazily from the live job whose
         current session id matches. A live unparked interactive process for
         the session means the window runs it directly, which clears the id.
+        The ~/.claude/sessions scans run in a thread; state changes happen
+        on the event loop and only if the window still holds that session.
         """
         ws = self.window_states.get(window_id)
         if ws is None or (not ws.session_id and not ws.bg_job_id):
             return ""
-        if has_live_interactive(ws.session_id):
-            if ws.bg_job_id:
+        sid = ws.session_id
+        if await asyncio.to_thread(has_live_interactive, sid):
+            if ws.bg_job_id and self.window_states.get(window_id) is ws:
                 ws.bg_job_id = ""
                 self._save_state()
             return ""
         if JOB_ID_RE.fullmatch(ws.bg_job_id):
             return ws.bg_job_id
-        job = find_live_job(session_id=ws.session_id) if ws.session_id else None
+        if not sid:
+            return ""
+        job = await asyncio.to_thread(find_live_job, session_id=sid)
         if job is None:
+            return ""
+        if self.window_states.get(window_id) is not ws or ws.session_id != sid:
             return ""
         ws.bg_job_id = job.job_id
         self._save_state()
