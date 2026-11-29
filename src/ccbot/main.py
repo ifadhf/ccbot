@@ -1,13 +1,18 @@
 """Application entry point — CLI dispatcher and bot bootstrap.
 
-Handles two execution modes:
+Handles these execution modes:
   1. `ccbot hook` — delegates to hook.hook_main() for Claude Code hook processing.
-  2. Default — configures logging, initializes tmux session, and starts the
+  2. `ccbot files` / `ccbot send-file` — file transfer helpers.
+  3. `ccbot link` — bind a running background session to a topic (link.py).
+  4. Default — takes bot.lock, initializes tmux session, and starts the
      Telegram bot polling loop via bot.create_bot().
 """
 
 import logging
 import sys
+
+# Open descriptor holding <CCBOT_DIR>/bot.lock while the bot runs.
+_bot_lock_fd: int | None = None
 
 
 def main() -> None:
@@ -23,10 +28,15 @@ def main() -> None:
 
             hook_main()
             return
+        if sys.argv[1] == "link":
+            from .link import link_main
+
+            link_main()
+            return
         # Reject anything else: silently falling through to "start the bot"
         # means a typo (or `ccbot --help`) launches a second bot instance
         # that races the real one for Telegram updates.
-        usage = "Usage: ccbot        start the Telegram bot\n       ccbot hook   run Claude Code hooks\n       ccbot files   show this topic's inbox/outbox\n       ccbot send-file PATH [--caption TEXT]   upload to this topic"
+        usage = "Usage: ccbot        start the Telegram bot\n       ccbot hook   run Claude Code hooks\n       ccbot files   show this topic's inbox/outbox\n       ccbot send-file PATH [--caption TEXT]   upload to this topic\n       ccbot link TARGET [--name NAME] [--topic ID] [--dry-run]   bind a background session to a topic"
         if sys.argv[1] in ("-h", "--help"):
             print(usage)
             return
@@ -59,6 +69,17 @@ def main() -> None:
     # AIORateLimiter (max_retries=5) handles retries itself; keep INFO for visibility
     logging.getLogger("telegram.ext.AIORateLimiter").setLevel(logging.INFO)
     logger = logging.getLogger(__name__)
+
+    # Hold bot.lock for the bot's lifetime so `ccbot link` never writes
+    # state.json while the bot runs (the bot would overwrite it).
+    global _bot_lock_fd
+    from .bot_lock import lock, try_lock
+
+    lock_path = config.config_dir / "bot.lock"
+    _bot_lock_fd = try_lock(lock_path)
+    if _bot_lock_fd is None:
+        logger.warning("waiting for bot.lock (is ccbot link running?)")
+        _bot_lock_fd = lock(lock_path)
 
     from .tmux_manager import tmux_manager
 

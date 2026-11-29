@@ -48,13 +48,13 @@ but coverage of touched modules should not drop.
 # Secrets or tokens committed by mistake
 git diff HEAD --unified=0 | grep -nE '^\+.*([0-9]{8,10}:[A-Za-z0-9_-]{35}|TELEGRAM_BOT_TOKEN *= *[^ ]|sk-[A-Za-z0-9]{20,})' || true
 # Debug prints in source (use logging instead)
-grep -rnE '^\s*print\(' src/ccbot/ | grep -vE '^src/ccbot/(main|hook|file_transfer)\.py:' | head -20 || true
+grep -rnE '^\s*print\(' src/ccbot/ | grep -vE '^src/ccbot/(main|hook|file_transfer|link)\.py:' | head -20 || true
 # Direct bot calls that bypass the MarkdownV2 fallback helpers in handlers
 git diff HEAD --unified=0 -- src/ccbot/handlers | grep -nE '^\+.*\.(reply_text|send_message|edit_message_text)\(' || true
 ```
 
 Treat any token match as CRITICAL. Prints and direct bot calls need a reason
-(CLI output in `main.py`, `hook.py`, and the `ccbot files`/`send-file` commands in `file_transfer.py`, or queue code with its own fallback).
+(CLI output in `main.py`, `hook.py`, the `ccbot files`/`send-file` commands in `file_transfer.py`, and `ccbot link` in `link.py`, or queue code with its own fallback).
 
 ## Phase 5: Diff review
 
