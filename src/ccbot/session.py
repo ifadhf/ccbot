@@ -34,6 +34,7 @@ from typing import Any
 
 import aiofiles
 
+from .bg_jobs import JOB_ID_RE, find_live_job, has_live_interactive
 from .config import config
 from .tmux_manager import tmux_manager
 from .transcript_parser import TranscriptParser
@@ -52,12 +53,15 @@ class WindowState:
         window_name: Display name of the window
         skip_permissions: Launched in Bypass mode (--dangerously-skip-permissions);
             recorded at launch so /recover relaunches in the same mode.
+        bg_job_id: Claude daemon job the window shows (`claude attach <job>` or a
+            TUI parked on it); empty for a window that runs its own session.
     """
 
     session_id: str = ""
     cwd: str = ""
     window_name: str = ""
     skip_permissions: bool = False
+    bg_job_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -68,13 +72,15 @@ class WindowState:
             d["window_name"] = self.window_name
         if self.skip_permissions:
             d["skip_permissions"] = True
+        if self.bg_job_id:
+            d["bg_job_id"] = self.bg_job_id
         return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "WindowState":
         if not isinstance(data, dict) or any(
             not isinstance(data.get(key, ""), str)
-            for key in ("session_id", "cwd", "window_name")
+            for key in ("session_id", "cwd", "window_name", "bg_job_id")
         ):
             raise ValueError("Invalid saved window state")
         skip = data.get("skip_permissions", False)
@@ -85,6 +91,7 @@ class WindowState:
             cwd=data.get("cwd", ""),
             window_name=data.get("window_name", ""),
             skip_permissions=skip,
+            bg_job_id=data.get("bg_job_id", ""),
         )
 
 
@@ -790,6 +797,10 @@ class SessionManager:
                     new_sid,
                     new_cwd,
                 )
+                if state.session_id != new_sid:
+                    # Another conversation now: a stale job id would make the
+                    # input guard compare against the wrong job.
+                    state.bg_job_id = ""
                 state.session_id = new_sid
                 state.cwd = new_cwd
                 changed = True
@@ -822,6 +833,31 @@ class SessionManager:
         if window_id not in self.window_states:
             self.window_states[window_id] = WindowState()
         return self.window_states[window_id]
+
+    def bg_job_id_for_window(self, window_id: str) -> str:
+        """Return the background job a window shows, or "" for a normal session.
+
+        Uses the persisted job id; fills it lazily from the live job whose
+        current session id matches. A live unparked interactive process for
+        the session means the window runs it directly, which clears the id.
+        """
+        ws = self.window_states.get(window_id)
+        if ws is None or (not ws.session_id and not ws.bg_job_id):
+            return ""
+        if has_live_interactive(ws.session_id):
+            if ws.bg_job_id:
+                ws.bg_job_id = ""
+                self._save_state()
+            return ""
+        if JOB_ID_RE.fullmatch(ws.bg_job_id):
+            return ws.bg_job_id
+        job = find_live_job(session_id=ws.session_id) if ws.session_id else None
+        if job is None:
+            return ""
+        ws.bg_job_id = job.job_id
+        self._save_state()
+        logger.info("Window %s shows background job %s", window_id, job.job_id)
+        return job.job_id
 
     def clear_window_session(self, window_id: str) -> None:
         """Clear session association for a window (e.g., after /clear command)."""

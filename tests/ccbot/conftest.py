@@ -166,3 +166,16 @@ def sample_pane_settings():
 @pytest.fixture
 def sample_pane_no_ui():
     return "$ echo hello\nhello\n$\n"
+
+
+# ── Background job registry ──────────────────────────────────────────────
+
+
+@pytest.fixture(autouse=True)
+def _empty_claude_sessions(monkeypatch, tmp_path_factory):
+    """Keep tests away from the real ~/.claude/sessions registry."""
+    import ccbot.bg_jobs as bg_jobs
+
+    empty = tmp_path_factory.mktemp("claude-sessions")
+    monkeypatch.setattr(bg_jobs, "sessions_dir", lambda: empty)
+    return empty

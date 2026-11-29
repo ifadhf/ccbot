@@ -580,3 +580,38 @@ async def test_bypass_timeout_error_mentions_warning(env):
     error = env.manager.pending_recoveries["-10011:42"]["error"]
     assert "No matching SessionStart hook" in error
     assert "Bypass" in error
+
+
+@pytest.mark.asyncio
+async def test_prepare_state_keeps_bg_job_for_same_session(env):
+    env.add_topic()
+    env.manager.window_states["@8"].bg_job_id = "45b698c5"
+    env.manager.tmux_session_identity = NEW_INSTANCE
+    env.windows["@8"] = TmuxWindow("@8", "Original", str(env.cwd), "claude")
+    env.write_hook("@8", SID, "", identity=NEW_INSTANCE)
+    await recovery.recover_sessions(env.manager)
+    assert env.manager.window_states["@8"].bg_job_id == "45b698c5"
+
+
+@pytest.mark.asyncio
+async def test_prepare_state_drops_bg_job_for_other_session(env):
+    env.add_topic()
+    env.manager.window_states["@8"].bg_job_id = "45b698c5"
+    env.manager.tmux_session_identity = NEW_INSTANCE
+    env.windows["@8"] = TmuxWindow("@8", "Original", str(env.cwd), "claude")
+    env.write_hook("@8", OTHER_SID, "", identity=NEW_INSTANCE)
+    await recovery.recover_sessions(env.manager)
+    assert env.manager.window_states["@8"].bg_job_id == ""
+
+
+@pytest.mark.asyncio
+async def test_recovered_window_is_not_a_bg_viewer(env):
+    env.add_topic()
+    env.manager.window_states["@8"].bg_job_id = "45b698c5"
+    env.manager._save_state()
+    await recovery.recover_sessions(env.manager)
+    assert env.manager.window_states["@1"].bg_job_id == ""
+    assert (
+        "bg_job_id"
+        not in json.loads(config.state_file.read_text())["window_states"]["@1"]
+    )

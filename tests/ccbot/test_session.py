@@ -399,3 +399,92 @@ class TestWindowStatePermissionMode:
         snapshot = SessionManager().pending_recoveries["100:42"]["window_state"]
         assert snapshot["skip_permissions"] is True
         assert WindowState.from_dict(snapshot).skip_permissions is True
+
+
+class TestWindowStateBgJob:
+    """bg_job_id records the background job a topic window shows."""
+
+    def test_roundtrip(self) -> None:
+        state = WindowState("sid", "/proj", "proj", bg_job_id="45b698c5")
+        data = state.to_dict()
+        assert data["bg_job_id"] == "45b698c5"
+        assert WindowState.from_dict(data) == state
+
+    def test_normal_omits_key(self) -> None:
+        assert "bg_job_id" not in WindowState("sid", "/proj").to_dict()
+
+    @pytest.mark.parametrize("value", [1, None, ["45b698c5"]])
+    def test_invalid_type_rejected(self, value) -> None:
+        with pytest.raises(ValueError):
+            WindowState.from_dict({"session_id": "s", "bg_job_id": value})
+
+    @pytest.mark.asyncio
+    async def test_new_session_in_map_clears_job(
+        self, mgr: SessionManager, monkeypatch, tmp_path
+    ) -> None:
+        map_file = tmp_path / "session_map.json"
+        map_file.write_text(
+            json.dumps({"ccbot:@4": {"session_id": "sid-2", "cwd": "/proj"}})
+        )
+        monkeypatch.setattr(session_mod.config, "session_map_file", map_file)
+        mgr.window_states["@4"] = WindowState("sid-1", "/proj", bg_job_id="45b698c5")
+        await mgr.load_session_map()
+        assert mgr.window_states["@4"].bg_job_id == ""
+
+    @pytest.mark.asyncio
+    async def test_same_session_keeps_job(
+        self, mgr: SessionManager, monkeypatch, tmp_path
+    ) -> None:
+        map_file = tmp_path / "session_map.json"
+        map_file.write_text(
+            json.dumps({"ccbot:@4": {"session_id": "sid-1", "cwd": "/new"}})
+        )
+        monkeypatch.setattr(session_mod.config, "session_map_file", map_file)
+        mgr.window_states["@4"] = WindowState("sid-1", "/proj", bg_job_id="45b698c5")
+        await mgr.load_session_map()
+        assert mgr.window_states["@4"].bg_job_id == "45b698c5"
+
+
+class TestBgJobIdForWindow:
+    @pytest.fixture
+    def jobs(self, monkeypatch):
+        from ccbot.bg_jobs import BgJob
+
+        live = {"sid-bg": BgJob("45b698c5", "sid-bg", "agent-x", "/w", 700)}
+        interactive: set[str] = set()
+        monkeypatch.setattr(
+            session_mod,
+            "find_live_job",
+            lambda *, job_id="", session_id="": live.get(session_id),
+        )
+        monkeypatch.setattr(
+            session_mod, "has_live_interactive", lambda sid: sid in interactive
+        )
+        return interactive
+
+    def test_unknown_window(self, mgr: SessionManager, jobs) -> None:
+        assert mgr.bg_job_id_for_window("@1") == ""
+        mgr.window_states["@1"] = WindowState()
+        assert mgr.bg_job_id_for_window("@1") == ""
+
+    def test_lazy_fill_persists(self, mgr: SessionManager, jobs, monkeypatch) -> None:
+        saves: list[int] = []
+        monkeypatch.setattr(SessionManager, "_save_state", lambda self: saves.append(1))
+        mgr.window_states["@1"] = WindowState("sid-bg", "/w")
+        assert mgr.bg_job_id_for_window("@1") == "45b698c5"
+        assert mgr.window_states["@1"].bg_job_id == "45b698c5"
+        assert saves == [1]
+
+    def test_persisted_id_used_without_lookup(self, mgr: SessionManager, jobs) -> None:
+        mgr.window_states["@1"] = WindowState("sid-old", "/w", bg_job_id="aaaaaaaa")
+        assert mgr.bg_job_id_for_window("@1") == "aaaaaaaa"
+
+    def test_normal_session_has_no_job(self, mgr: SessionManager, jobs) -> None:
+        mgr.window_states["@1"] = WindowState("sid-normal", "/w")
+        assert mgr.bg_job_id_for_window("@1") == ""
+
+    def test_live_interactive_clears(self, mgr: SessionManager, jobs) -> None:
+        jobs.add("sid-bg")
+        mgr.window_states["@1"] = WindowState("sid-bg", "/w", bg_job_id="45b698c5")
+        assert mgr.bg_job_id_for_window("@1") == ""
+        assert mgr.window_states["@1"].bg_job_id == ""

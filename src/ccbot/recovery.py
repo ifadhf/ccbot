@@ -56,6 +56,8 @@ async def _prepare_state(
             # Hook entries never carry the launch mode; keep the recorded one.
             state = WindowState.from_dict(info)
             state.skip_permissions = previous.skip_permissions
+            if state.session_id == previous.session_id:
+                state.bg_job_id = previous.bg_job_id
             manager.window_states[wid] = state
         window = windows.get(wid)
         legacy_match = bool(
@@ -238,6 +240,8 @@ async def _recover_topic(manager: SessionManager, key: str, identity: str) -> bo
         # Record the mode actually launched: with the flag off a Bypass record
         # is relaunched (and from now on kept) as Normal.
         state.skip_permissions = bypass
+        # The relaunched process runs the conversation itself, not a viewer.
+        state.bg_job_id = ""
         manager.window_states[wid] = state
         manager.window_display_names[wid] = state.window_name
         manager.thread_bindings.setdefault(route_id, {})[topic_id] = wid

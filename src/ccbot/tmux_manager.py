@@ -61,6 +61,8 @@ class TmuxWindow:
     cwd: str  # Current working directory
     pane_current_command: str = ""  # Process running in active pane
     recovery_token: str = ""  # Identifies a journaled restore across bot crashes.
+    pane_title: str = ""  # Active pane title (Claude sets "✳ <session name>").
+    pane_id: str = ""  # Active pane id, e.g. "%12".
 
 
 class TmuxManager:
@@ -146,9 +148,13 @@ class TmuxManager:
                     if pane:
                         cwd = pane.pane_current_path or ""
                         pane_cmd = pane.pane_current_command or ""
+                        pane_title = pane.pane_title or ""
+                        pane_id = pane.pane_id or ""
                     else:
                         cwd = ""
                         pane_cmd = ""
+                        pane_title = ""
+                        pane_id = ""
 
                     windows.append(
                         TmuxWindow(
@@ -166,6 +172,8 @@ class TmuxManager:
                                     else ""
                                 )
                             ),
+                            pane_title=pane_title,
+                            pane_id=pane_id,
                         )
                     )
                 except Exception as e:
