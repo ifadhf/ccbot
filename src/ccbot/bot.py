@@ -75,6 +75,7 @@ from .handlers.callback_data import (
     CB_ASK_SPACE,
     CB_ASK_TAB,
     CB_ASK_UP,
+    CB_BG_REATTACH,
     CB_DIR_CANCEL,
     CB_DIR_CONFIRM,
     CB_DIR_PAGE,
@@ -91,6 +92,12 @@ from .handlers.callback_data import (
     CB_WIN_BIND,
     CB_WIN_CANCEL,
     CB_WIN_NEW,
+)
+from .handlers.bg_guard import (
+    guard_window,
+    handle_reattach_callback,
+    hold_if_off_screen,
+    reattach_keyboard,
 )
 from .handlers.cleanup import clear_topic_state
 from .handlers.directory_browser import (
@@ -950,6 +957,8 @@ async def forward_command_handler(
         display = session_manager.get_display_name(wid)
         await safe_reply(update.message, f"❌ Window '{display}' no longer exists.")
         return
+    if await hold_if_off_screen(update.message, wid):
+        return
 
     display = session_manager.get_display_name(wid)
     logger.info(
@@ -1050,6 +1059,9 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
 
+    if await hold_if_off_screen(update.message, wid):
+        return
+
     # Download the highest-resolution photo
     photo = update.message.photo[-1]
     tg_file = await photo.get_file()
@@ -1136,6 +1148,9 @@ async def voice_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             f"❌ Window '{display}' no longer exists. Binding removed.\n"
             "Send a message to start a new session.",
         )
+        return
+
+    if await hold_if_off_screen(update.message, wid):
         return
 
     # Download voice as in-memory bytes
@@ -1482,6 +1497,11 @@ async def text_handler(
             else f"❌ Window '{display}' no longer exists. Binding removed.\n"
             "Send a message to start a new session.",
         )
+        return
+
+    # A background session viewer that left its job must not receive text:
+    # Enter in Claude's agent view starts a new agent.
+    if await hold_if_off_screen(update.message, wid):
         return
 
     # Cosmetic / outbound-Telegram steps below must NEVER abort the handler
@@ -2354,7 +2374,18 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             topic_data.pop("_pending_thread_text", None)
             topic_data.pop("_pending_user_id", None)
             topic_data.pop("_pending_thread_id", None)
+        held = False
         if pending_text:
+            held, notice = await guard_window(selected_wid)
+            if notice:
+                await safe_send(
+                    context.bot,
+                    session_manager.resolve_chat_id(route_id, thread_id),
+                    notice,
+                    message_thread_id=thread_id,
+                    reply_markup=reattach_keyboard(selected_wid) if held else None,
+                )
+        if pending_text and not held:
             send_ok, send_msg = await session_manager.send_to_window(
                 selected_wid, pending_text
             )
@@ -2536,6 +2567,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         thread_id = _get_thread_id(update)
         await handle_interactive_ui(context.bot, route_id, window_id, thread_id)
         await query.answer("🔄")
+
+    # Background session viewer: reopen the job in the bound window
+    elif data.startswith(CB_BG_REATTACH):
+        await handle_reattach_callback(query, route_id, cb_thread_id, data)
 
     # Screenshot quick keys: send key to tmux window
     elif data.startswith(CB_KEYS_PREFIX):

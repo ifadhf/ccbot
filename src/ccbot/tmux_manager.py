@@ -423,6 +423,45 @@ class TmuxManager:
 
         return await asyncio.to_thread(_sync_kill)
 
+    async def respawn_pane(self, window_id: str, cwd: str) -> bool:
+        """Replace whatever runs in a window's active pane with a fresh shell.
+
+        Keeps the window (and its ID) but kills the pane's processes. The
+        tmux default shell is passed explicitly: without a command tmux would
+        rerun the pane's original command, which for a recovery window is a
+        `claude --resume` of the conversation.
+        """
+
+        def _sync_respawn() -> bool:
+            session = self.get_session()
+            if not session:
+                return False
+            try:
+                window = session.windows.get(window_id=window_id)
+                if not window or not window.active_pane:
+                    return False
+                shell = self.server.cmd("show-options", "-gv", "default-shell")
+                args = ["-k"]
+                if cwd:
+                    args += ["-c", cwd]
+                if shell.stdout and shell.stdout[0].strip():
+                    args.append(shell.stdout[0].strip())
+                result = window.active_pane.cmd("respawn-pane", *args)
+                if result.stderr:
+                    logger.error(
+                        "Failed to respawn pane in %s: %s",
+                        window_id,
+                        " ".join(result.stderr),
+                    )
+                    return False
+                logger.info("Respawned pane in window %s", window_id)
+                return True
+            except Exception as e:
+                logger.error(f"Failed to respawn pane in {window_id}: {e}")
+                return False
+
+        return await asyncio.to_thread(_sync_respawn)
+
     async def create_window(
         self,
         work_dir: str,

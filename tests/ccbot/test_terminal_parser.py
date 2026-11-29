@@ -5,6 +5,7 @@ import pytest
 from ccbot.terminal_parser import (
     extract_bash_output,
     extract_interactive_content,
+    is_agent_view,
     is_bypass_warning,
     is_interactive_ui,
     parse_status_line,
@@ -372,3 +373,59 @@ class TestBypassWarningFalsePositives:
             "╰──────────────────────────────╯\n"
         )
         assert is_bypass_warning(pane)
+
+
+# ── is_agent_view ───────────────────────────────────────────────────────
+
+# Sanitized from Claude Code 2.1.332 after pressing ← in `claude attach`.
+AGENT_VIEW_PANE = (
+    "  ∙ Release checklist               Built and signed; waiting on review…   #16   1h\n"
+    "  ∙ Docs refresh                    stopped                                #36   2h\n"
+    "  … 13 more\n"
+    + "─" * 80
+    + "\n❯ describe a task for a new session\n"
+    + "─" * 80
+    + "\n  enter to return · space to reply · ctrl+x to remove · ? for shortcuts\n"
+)
+
+# The same job shown by `claude attach` (state A of the experiment).
+ATTACHED_PANE = (
+    "❯ reply with OK only\n"
+    "● OK\n"
+    "✻ Crunched for 3s · done 9.53\n"
+    + "─" * 60
+    + " sample-job ─\n❯ \n"
+    + "─" * 80
+    + "\n  ⏵⏵ auto mode on (shift+tab to cycle) · ← 3 agents\n"
+)
+
+
+class TestIsAgentView:
+    def test_agent_view_detected(self):
+        assert is_agent_view(AGENT_VIEW_PANE)
+
+    def test_footer_alone_detected(self):
+        pane = "\n".join(AGENT_VIEW_PANE.split("\n")[:3]) + (
+            "\n  enter to return · space to reply · ctrl+x to remove\n"
+        )
+        assert is_agent_view(pane)
+
+    def test_attached_session_is_not_agent_view(self):
+        assert not is_agent_view(ATTACHED_PANE)
+        assert not is_agent_view("")
+
+    def test_marker_above_bottom_lines_ignored(self):
+        pane = (
+            "● I typed describe a task for a new session\n"
+            "❯ describe a task for a new session\n"
+            + "\n".join(f"line {i}" for i in range(20))
+            + "\n"
+            + ATTACHED_PANE
+        )
+        assert not is_agent_view(pane)
+
+    def test_quoted_marker_in_reply_is_not_agent_view(self):
+        pane = "● The placeholder reads: describe a task for a new session\n" + (
+            ATTACHED_PANE
+        )
+        assert not is_agent_view(pane)

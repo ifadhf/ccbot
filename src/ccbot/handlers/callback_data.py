@@ -11,6 +11,7 @@ Constants:
   - CB_ASK_*: Interactive UI navigation (arrows, enter, esc)
   - CB_KEYS_PREFIX: Screenshot control keys (kb:<key_id>:<window>)
   - CB_PERM_*: Permission mode picker (CCBOT_PERMISSION_CHOICE)
+  - CB_BG_REATTACH: Reattach a background session viewer (bg:ra:<window>)
 """
 
 # History pagination
@@ -57,3 +58,6 @@ CB_PERM_PREFIX = "pm:"
 CB_PERM_NORMAL = "pm:n:"
 CB_PERM_BYPASS = "pm:b:"
 CB_PERM_CANCEL = "pm:x:"
+
+# Background session viewer: reopen the job in the topic window. bg:ra:<window>
+CB_BG_REATTACH = "bg:ra:"

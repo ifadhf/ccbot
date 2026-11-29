@@ -11,7 +11,7 @@ a changed Claude Code version, edit UI_PATTERNS / STATUS_SPINNERS.
 
 Key functions: is_interactive_ui(), is_bypass_warning(),
 extract_interactive_content(), parse_status_line(), strip_pane_chrome(),
-extract_bash_output().
+extract_bash_output(), is_agent_view().
 """
 
 import re
@@ -286,6 +286,32 @@ def parse_status_line(pane_text: str) -> str | None:
         # First non-empty line above separator isn't a spinner → no status
         return None
     return None
+
+
+# ── Agent view detection ────────────────────────────────────────────────
+
+# Claude Code's agent view (the background session list opened with ← or by
+# leaving `claude attach`) has a prompt that starts a NEW agent on Enter.
+# Markers observed in Claude Code 2.1.332: the prompt placeholder and the
+# footer key hints. Only the bottom of the pane is searched, so a transcript
+# quoting them does not count.
+_AGENT_VIEW_PLACEHOLDER = "describe a task for a new session"
+_AGENT_VIEW_FOOTER = ("enter to return", "space to reply")
+_AGENT_VIEW_TAIL_LINES = 15
+
+
+def is_agent_view(pane_text: str) -> bool:
+    """Detect Claude Code's agent view in the bottom lines of a pane."""
+    if not pane_text:
+        return False
+    lines = pane_text.rstrip("\n").split("\n")[-_AGENT_VIEW_TAIL_LINES:]
+    for line in lines:
+        stripped = line.strip()
+        if stripped.lstrip("❯").strip() == _AGENT_VIEW_PLACEHOLDER:
+            return True
+        if all(marker in stripped for marker in _AGENT_VIEW_FOOTER):
+            return True
+    return False
 
 
 # ── Pane chrome stripping & bash output extraction ─────────────────────
