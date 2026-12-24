@@ -1,0 +1,26 @@
+
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Haiku 5.5
+ ▝▝   ▝▝   /tmp/demo
+
+
+❯ Use the AskUserQuestion tool now with exactly one
+  single-select question: "Which color do you prefer for the
+  button?" header "Color", options Red (Recommended), Green,
+  Blue each with a one sentence description. Do nothing else.
+
+● Answered Claude's questions:
+  ⎿  · Which color do you prefer for the button? → purple
+     please
+
+
+
+
+
+
+* Billowing… (3s · ↓ 211 tokens)
+
+───────────────────────────────────────────────────────────────
+❯ 
+───────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · …

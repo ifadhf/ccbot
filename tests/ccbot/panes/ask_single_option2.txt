@@ -1,0 +1,26 @@
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Haiku 5.5
+ ▝▝   ▝▝   /tmp/demo
+
+
+❯ Use the AskUserQuestion tool now with exactly one
+  single-select question: "Which color do you prefer for the
+  button?" header "Color", options Red (Recommended), Green,
+  Blue each with a one sentence description. Do nothing else.
+
+───────────────────────────────────────────────────────────────
+  Ask · Color
+
+  Which color do you prefer for the button?
+    1. Red (Recommended)
+       A bold, high-contrast color that draws attention and
+       works well for primary calls to action.
+  ❯ 2. Green
+       A calm, positive color often associated with success
+       and confirmation actions.
+    3. Blue
+       A neutral, trustworthy color that is common for
+       standard buttons and links.
+    4. Type something else
+
+  ↑/↓ to navigate · enter to select · esc to cancel

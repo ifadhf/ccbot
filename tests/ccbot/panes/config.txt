@@ -1,0 +1,26 @@
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Settings  Status   Config   Usage   Stats
+
+  ⌕ Search settings…
+
+  ❯ Auto-compact                      on
+    Auto-compact window               auto (400k tokens) ›
+    Idle compaction                   on
+    Voice requests while locked       off
+    ⚠ When on, anyone nearby could use a voice call to
+    control this computer, including its files, browser,
+    and credentials, even while it’s locked. Voice
+    requests also need this where Claude Code can’t tell
+    if it’s locked.
+    Continue automatically at usage   on
+      limit
+    Switch models when a message is   Not asked yet ›
+      flagged
+    Show tips                         on
+    Reduce motion                     off
+    Show Clawd carrying files         off
+    Thinking mode                     on
+    ↓ 42 more
+
+  ↓ to navigate · ↑ to switch tabs · esc to go back

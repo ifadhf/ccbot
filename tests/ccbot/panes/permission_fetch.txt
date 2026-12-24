@@ -1,0 +1,26 @@
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Haiku 5.5
+ ▝▝   ▝▝   /tmp/demo
+
+
+❯ Use the WebFetch tool on https://example.com with prompt
+  "title"
+
+● Fetch(https://example.com)
+  ⎿  Fetching…
+
+───────────────────────────────────────────────────────────────
+ Fetch · from the web-fetch agent           ctrl+x r to report
+ Claude wants to fetch content from example.com
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ url: https://example.com/
+ │ prompt: What is the text inside the <title> element of this
+ │ page? If the title is unclear, give the main heading
+ │ instead. Return only the title text.
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to allow Claude to fetch this content?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for example.com
+   3. No, and tell Claude what to do differently
+
+ enter to confirm · esc to cancel

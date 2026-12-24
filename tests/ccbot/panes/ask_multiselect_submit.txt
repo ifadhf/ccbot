@@ -1,0 +1,26 @@
+
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Haiku 5.5
+ ▝▝   ▝▝   /tmp/demo
+
+
+❯ Use the AskUserQuestion tool now with exactly one question,
+  multiSelect true, header "Extras": "Which extras do you
+  want?" options Icon, Shadow, Border with short descriptions.
+  Do nothing else.
+
+
+───────────────────────────────────────────────────────────────
+  Ask · Extras
+
+  Which extras do you want?
+    1. [✔] Icon
+           Add an icon next to the element
+    2. [ ] Shadow
+           Add a drop shadow effect
+    3. [ ] Border
+           Add a border outline around the element
+    4. [ ] Type something else
+  ❯    Submit
+
+  ↑/↓ to navigate · enter to confirm · esc to cancel

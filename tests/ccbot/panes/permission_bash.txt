@@ -1,0 +1,26 @@
+
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Haiku 5.5
+ ▝▝   ▝▝   /tmp/demo
+
+
+❯ Run this exact bash command: touch newfile_x && rm newfile_x
+
+● Creating and then removing newfile_x in the working directory
+  ⎿  $ touch newfile_x && rm newfile_x
+
+───────────────────────────────────────────────────────────────
+ Bash command
+ Create and then remove newfile_x in the working directory
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ touch newfile_x && rm newfile_x
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for touch newfile_x and rm
+      newfile_x commands in /tmp/demo
+   3. Yes, and switch to auto mode · auto mode handles these
+      prompts for you
+   4. No
+
+ tab to amend · esc to cancel

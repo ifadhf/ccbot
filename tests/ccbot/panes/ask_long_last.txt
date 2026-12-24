@@ -1,0 +1,27 @@
+  must be about 90 words long describing a deployment dilemma.
+  Provide 4 options, each with a description of about 45
+  words. Do nothing else.
+
+───────────────────────────────────────────────────────────────
+  Ask · Rollout
+
+  │ Your team has finished a change to the billing service,
+  │ and it passed all tests in staging. Staging matches
+  │ production closely, but it has never handled the full
+  │ holiday load. Production traffic peaks tomorrow morning,
+  │ and a bad deploy would block customer payments for
+  │ everyone. Leadership wants the fix shipped this week, but
+  │ the release process allows only one rollout window
+  │ before the holiday freeze. Rollback is possible but slow.
+  │ How should the change reach production?
+    ↑ 4 more
+  ❯ 5. Type something else
+
+
+
+
+
+
+
+
+  enter to submit · ctrl+g to edit in VS Code · esc to cancel

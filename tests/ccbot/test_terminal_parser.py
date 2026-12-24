@@ -1,5 +1,7 @@
 """Tests for terminal_parser — regex-based detection of Claude Code UI elements."""
 
+from pathlib import Path
+
 import pytest
 
 from ccbot.terminal_parser import (
@@ -212,6 +214,100 @@ class TestExtractInteractiveContent:
     def test_min_gap_too_small_returns_none(self):
         pane = "  Do you want to proceed?\n  Esc to cancel\n"
         assert extract_interactive_content(pane) is None
+
+
+# ── Claude Code 2.1.358 dialogs ──────────────────────────────────────────
+
+# Panes captured from Claude Code 2.1.358 at 63x27, the size of a topic window.
+PANES = Path(__file__).parent / "panes"
+
+
+def _pane(name: str) -> str:
+    return (PANES / f"{name}.txt").read_text(encoding="utf-8")
+
+
+class TestCurrentDialogs:
+    @pytest.mark.parametrize(
+        ("pane", "name", "first", "last"),
+        [
+            ("ask_single", "AskUserQuestion", "Ask · Color", "enter to select"),
+            ("ask_single_option2", "AskUserQuestion", "Ask · Color", "enter to select"),
+            ("ask_single_typing", "AskUserQuestion", "Ask · Color", "enter to submit"),
+            ("ask_multiselect", "AskUserQuestion", "Ask · Extras", "space to toggle"),
+            (
+                "ask_multiselect_submit",
+                "AskUserQuestion",
+                "Ask · Extras",
+                "enter to confirm",
+            ),
+            ("ask_tabs", "AskUserQuestion", "Ask  Color ✔", "space to toggle"),
+            ("ask_tabs_review", "AskUserQuestion", "Ask  Color ✔", "enter to select"),
+            ("ask_tabs_wrapped", "AskUserQuestion", "Ask  Environ", "enter to select"),
+            ("ask_long", "AskUserQuestion", "Ask · Rollout", "enter to select"),
+            ("ask_long_last", "AskUserQuestion", "Ask · Rollout", "enter to submit"),
+            ("plan", "ExitPlanMode", "Would you like to proceed?", "ctrl+g to edit"),
+            (
+                "plan_option3",
+                "ExitPlanMode",
+                "Would you like to proceed?",
+                "ctrl+g to edit",
+            ),
+            ("permission_bash", "PermissionPrompt", "Do you want to", "tab to amend"),
+            (
+                "permission_bash_option2",
+                "PermissionPrompt",
+                "Do you want to",
+                "esc to cancel",
+            ),
+            ("permission_edit", "PermissionPrompt", "Do you want to", "tab to amend"),
+            ("permission_write", "PermissionPrompt", "Do you want to", "tab to amend"),
+            (
+                "permission_fetch",
+                "PermissionPrompt",
+                "Do you want to allow",
+                "enter to confirm",
+            ),
+            ("model", "Settings", "Select model", "enter to save"),
+            ("config", "Settings", "Settings  Status", "esc to go back"),
+            ("rewind_list", "RestoreCheckpoint", "Rewind", "enter to continue"),
+            ("rewind_confirm", "RestoreCheckpoint", "Rewind", "esc to go back"),
+            (
+                "trust_folder",
+                "TrustFolder",
+                "Trust this folder?",
+                "enter to confirm",
+            ),
+        ],
+    )
+    def test_dialog_detected(self, pane: str, name: str, first: str, last: str):
+        result = extract_interactive_content(_pane(pane))
+        assert result is not None
+        assert result.name == name
+        lines = result.content.split("\n")
+        assert lines[0].strip().startswith(first)
+        assert last in lines[-1]
+
+    def test_all_options_and_cursor_are_shown(self):
+        result = extract_interactive_content(_pane("ask_single_option2"))
+        assert result is not None
+        for text in ("1. Red", "❯ 2. Green", "3. Blue", "4. Type something else"):
+            assert text in result.content
+
+    def test_answered_question_is_not_a_dialog(self):
+        assert extract_interactive_content(_pane("ask_answered")) is None
+
+    def test_dialog_quoted_above_the_prompt_is_ignored(self, chrome: str):
+        for name in ("ask_single", "ask_tabs", "trust_folder", "rewind_list"):
+            assert (
+                extract_interactive_content(_pane(name).rstrip() + "\n" + chrome)
+                is None
+            )
+
+    def test_quoted_header_does_not_hide_the_real_dialog(self):
+        quoted = "  Ask · Old\n  Which one?\n  enter to select · esc to cancel\n"
+        result = extract_interactive_content(quoted + _pane("ask_single"))
+        assert result is not None
+        assert result.content.lstrip().startswith("Ask · Color")
 
 
 # ── is_interactive_ui ────────────────────────────────────────────────────

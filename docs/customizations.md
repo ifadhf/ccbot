@@ -1,6 +1,6 @@
 # CCBot customizations
 
-Version `0.1.0+custom.8` extends `ifadhf/ccbot` at
+Version `0.1.0+custom.9` extends `ifadhf/ccbot` at
 `f2019b96081a0a7aa75a4478a1ef97c7a26ca84f` (`local-patches`). It supports private
 groups for individual users and a shared group, with an independent Claude
 session for each named Telegram topic.
@@ -351,6 +351,30 @@ install -D -m 644 docs/skills/ccbot-link/SKILL.md ~/.claude/skills/ccbot-link/SK
 
 Then run `/ccbot-link <target>` in Claude Code. The skill is user-invoked
 only.
+
+## Answering Claude's prompts from Telegram
+
+When Claude asks something, the topic shows the dialog text with arrow, Space,
+Tab, Enter and Esc buttons. CCBot finds the dialog by reading the tmux pane, so
+a Claude Code release that rewords its dialogs can break this: the
+`Notification` hook still sends its mention, but no buttons appear. That
+happened with Claude Code 2.1.358, which replaced the `☐` question header with
+`Ask · Header` (or `Ask  Header   Header   Submit` for several questions) and
+made the key hints lowercase.
+
+The buttons now cover these 2.1.358 dialogs: questions (single, multiple choice
+and several tabs), plan approval, permission prompts, `/model`, `/config`,
+`/rewind`, and the "Trust this folder?" dialog. The older wording is still
+recognized. A dialog counts only when its `esc to …` hint line is at the bottom
+of the pane, so text that quotes a dialog does not bring up buttons.
+
+To answer a question in your own words, send a normal message: Claude Code puts
+it in "Type something else" and submits it.
+
+If buttons stop appearing after a Claude Code update, look for
+`No interactive UI detected` in the bot log. It prints the last lines of the
+pane. Capture the dialog into `tests/ccbot/panes/` and adjust `UI_PATTERNS` in
+`terminal_parser.py`.
 
 ## Notification mentions
 

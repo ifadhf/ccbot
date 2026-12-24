@@ -2,8 +2,8 @@
 
 Parses captured tmux pane content to detect:
   - Interactive UIs (AskUserQuestion, ExitPlanMode, Permission Prompt,
-    BypassPermissionsWarning, RestoreCheckpoint) via regex-based UIPattern
-    matching with top/bottom delimiters.
+    BypassPermissionsWarning, RestoreCheckpoint, TrustFolder, Settings) via
+    regex-based UIPattern matching with top/bottom delimiters.
   - Status line (spinner characters + working text) by scanning from bottom up.
 
 All Claude Code text patterns live here. To support a new UI type or
@@ -33,6 +33,8 @@ class UIPattern:
     Extraction scans lines top-down: the first line matching any `top` pattern
     marks the start, the first subsequent line matching any `bottom` pattern
     marks the end.  Both boundary lines are included in the extracted content.
+    With ``bottom_within_last`` set, it scans upward instead: the last `bottom`
+    line ends the region and the nearest `top` line above it starts it.
 
     ``top`` and ``bottom`` are tuples of compiled regexes — any single match
     is sufficient.  This accommodates wording changes across Claude Code
@@ -50,7 +52,40 @@ class UIPattern:
 
 # ── UI pattern definitions (order matters — first match wins) ────────────
 
+# Claude Code 2.1.358 ends every dialog with a lowercase key-hint line such as
+# "↑/↓ to navigate · enter to select · esc to cancel". The hints before "esc"
+# change with the selected row, so only the last one is matched.
+_ESC_HINT = (re.compile(r"(?:^|·)\s*esc to (?:cancel|exit|go back)\s*$"),)
+
+# That line is the last one on screen. The normal prompt draws at least four
+# lines below the transcript, so a quoted dialog never passes this limit.
+_ESC_HINT_WITHIN_LAST = 3
+
+
+def _current_dialog(name: str, *top: str) -> UIPattern:
+    """Build a pattern for a Claude Code 2.1.358+ dialog ending in _ESC_HINT."""
+    return UIPattern(
+        name=name,
+        top=tuple(re.compile(regex) for regex in top),
+        bottom=_ESC_HINT,
+        bottom_within_last=_ESC_HINT_WITHIN_LAST,
+    )
+
+
 UI_PATTERNS: list[UIPattern] = [
+    # Claude Code 2.1.358+, checked against live panes (tests/ccbot/panes).
+    # One question: "Ask · Header". Several: "Ask  Header ✔   Header   Submit".
+    _current_dialog("AskUserQuestion", r"^\s*Ask(?: · | {2,})\S"),
+    _current_dialog("ExitPlanMode", r"^\s*Would you like to proceed\?"),
+    _current_dialog(
+        "PermissionPrompt",
+        r"^\s*Do you want to (?:proceed\?|(?:make this edit|create|delete|allow)\b)",
+    ),
+    _current_dialog("RestoreCheckpoint", r"^\s*Rewind\s*$"),
+    _current_dialog("Settings", r"^\s*Select model\s*$", r"^\s*Settings {2,}Status\b"),
+    # Shown before Claude starts in a new folder; "No, exit" is preselected.
+    _current_dialog("TrustFolder", r"^\s*Trust this folder\?"),
+    # Older Claude Code versions.
     UIPattern(
         name="ExitPlanMode",
         top=(
@@ -161,6 +196,9 @@ def _try_extract(lines: list[str], pattern: UIPattern) -> InteractiveUIContent |
     to the last non-empty line (used for multi-tab AskUserQuestion where the
     bottom delimiter varies by tab).
     """
+    if pattern.bottom_within_last:
+        return _try_extract_from_bottom(lines, pattern)
+
     top_idx: int | None = None
     bottom_idx: int | None = None
 
@@ -184,11 +222,43 @@ def _try_extract(lines: list[str], pattern: UIPattern) -> InteractiveUIContent |
 
     if bottom_idx is None or bottom_idx - top_idx < pattern.min_gap:
         return None
-    if pattern.bottom_within_last:
-        later = sum(1 for line in lines[bottom_idx + 1 :] if line.strip())
-        if later >= pattern.bottom_within_last:
+
+    return _build_content(lines, top_idx, bottom_idx, pattern)
+
+
+def _try_extract_from_bottom(
+    lines: list[str], pattern: UIPattern
+) -> InteractiveUIContent | None:
+    """Match a pattern whose bottom line must be near the end of the pane.
+
+    Only the last ``bottom_within_last`` non-empty lines may hold the bottom
+    marker; the nearest top marker above it starts the region.
+    """
+    seen = 0
+    bottom_idx: int | None = None
+    for i in range(len(lines) - 1, -1, -1):
+        if not lines[i].strip():
+            continue
+        if any(p.search(lines[i]) for p in pattern.bottom):
+            bottom_idx = i
+            break
+        seen += 1
+        if seen >= pattern.bottom_within_last:
             return None
 
+    if bottom_idx is None:
+        return None
+
+    for i in range(bottom_idx - pattern.min_gap, -1, -1):
+        if any(p.search(lines[i]) for p in pattern.top):
+            return _build_content(lines, i, bottom_idx, pattern)
+    return None
+
+
+def _build_content(
+    lines: list[str], top_idx: int, bottom_idx: int, pattern: UIPattern
+) -> InteractiveUIContent:
+    """Join the matched region, both boundary lines included."""
     content = "\n".join(lines[top_idx : bottom_idx + 1]).rstrip()
     return InteractiveUIContent(content=_shorten_separators(content), name=pattern.name)
 

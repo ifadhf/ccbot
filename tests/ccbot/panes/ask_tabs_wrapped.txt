@@ -1,0 +1,26 @@
+
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Haiku 5.5
+ ▝▝   ▝▝   /tmp/demo
+
+
+❯ Use the AskUserQuestion tool now with exactly four
+  single-select questions with headers "Environment",
+  "Deployment", "Monitoring", "Rollbacks". Each has a
+  one-sentence question and options Yes and No with short
+  descriptions. Do nothing else.
+
+
+───────────────────────────────────────────────────────────────
+  Ask  Environment   Deployment   Monitoring   Rollbacks
+   Submit
+
+  │ Should this change be set up to run in the Environment
+  │ stage before it goes anywhere else?
+  ❯ 1. Yes
+       Deploy to the Environment stage first.
+    2. No
+       Skip the Environment stage.
+    3. Type something else
+
+  ←/→ to switch · enter to select · esc to cancel

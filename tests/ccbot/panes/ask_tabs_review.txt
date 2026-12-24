@@ -1,0 +1,26 @@
+▝▜██████▀  Haiku 5.5
+ ▝▝   ▝▝   /tmp/demo
+
+
+❯ Use the AskUserQuestion tool now with exactly three
+  questions in one call. Q1 single-select header "Color":
+  "Which color?" options Red, Green. Q2 multiSelect true
+  header "Extras": "Which extras do you want?" options Icon,
+  Shadow, Border. Q3 single-select header "Size": "Which
+  size?" options Small, Large. Short descriptions. Do nothing
+  else.
+
+───────────────────────────────────────────────────────────────
+  Ask  Color ✔   Extras ✔   Size   Submit
+
+  Color:   Green
+  Extras:  Icon
+  Size:    Not answered
+
+  ❯ 1. Submit answers
+    2. Cancel
+
+  ←/→ to switch · enter to select · esc to cancel
+
+
+
