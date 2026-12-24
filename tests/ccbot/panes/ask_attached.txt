@@ -1,0 +1,26 @@
+
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Haiku 5.5
+ ▝▝   ▝▝   /tmp/demo
+
+
+❯ Call the AskUserQuestion tool now with exactly two
+  questions: header "Color" "Which color?" options Red, Green;
+  header "Extras" multiSelect true "Which extras?" options
+  Icon, Shadow. Short descriptions. After the answers, run
+  this exact bash command: touch zz && rm zz
+
+
+───────────────────────────────────────────────────────────────
+  Ask  Color   Extras   Submit
+
+  Which color?
+  ❯ 1. Red
+       Red color option
+    2. Green
+       Green color option
+    3. Type something else
+
+  ←/→ to switch · enter to select · esc to cancel
+
+─────────────────────────────────────────────── sample-job ─

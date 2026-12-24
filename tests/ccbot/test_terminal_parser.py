@@ -216,9 +216,10 @@ class TestExtractInteractiveContent:
         assert extract_interactive_content(pane) is None
 
 
-# ── Claude Code 2.1.358 dialogs ──────────────────────────────────────────
+# ── Current Claude Code dialogs ──────────────────────────────────────────
 
-# Panes captured from Claude Code 2.1.358 at 63x27, the size of a topic window.
+# Panes captured at 63x27, the size of a topic window, from Claude Code 2.1.358
+# (ask_tabs_custom_* from 2.1.355, whose dialogs look the same).
 PANES = Path(__file__).parent / "panes"
 
 
@@ -243,6 +244,11 @@ class TestCurrentDialogs:
             ("ask_tabs", "AskUserQuestion", "Ask  Color ✔", "space to toggle"),
             ("ask_tabs_review", "AskUserQuestion", "Ask  Color ✔", "enter to select"),
             ("ask_tabs_wrapped", "AskUserQuestion", "Ask  Environ", "enter to select"),
+            # The hint line is too long for the pane and wraps after "esc to".
+            ("ask_tabs_custom_row", "AskUserQuestion", "Ask  Color ✔", "cancel"),
+            ("ask_tabs_custom_typed", "AskUserQuestion", "Ask  Color ✔", "cancel"),
+            # `claude attach` draws a border with the job name below the hints.
+            ("ask_attached", "AskUserQuestion", "Ask  Color", "enter to select"),
             ("ask_long", "AskUserQuestion", "Ask · Rollout", "enter to select"),
             ("ask_long_last", "AskUserQuestion", "Ask · Rollout", "enter to submit"),
             ("plan", "ExitPlanMode", "Would you like to proceed?", "ctrl+g to edit"),
@@ -292,6 +298,21 @@ class TestCurrentDialogs:
         assert result is not None
         for text in ("1. Red", "❯ 2. Green", "3. Blue", "4. Type something else"):
             assert text in result.content
+
+    def test_wrapped_hint_line_in_an_attached_view(self):
+        border = "─" * 40 + " sample-job ─\n"
+        pane = _pane("ask_tabs_custom_row").rstrip() + "\n" + border
+        result = extract_interactive_content(pane)
+        assert result is not None
+        assert "ctrl+g to edit in VS Code · esc to\n  cancel" in result.content
+        assert "sample-job" not in result.content
+
+    def test_capitalized_key_hints(self):
+        # Footer seen in the bot log before the hints became lowercase.
+        pane = _pane("ask_single").replace(
+            "enter to select · esc to cancel", "Enter to select · Esc to cancel"
+        )
+        assert is_interactive_ui(pane)
 
     def test_answered_question_is_not_a_dialog(self):
         assert extract_interactive_content(_pane("ask_answered")) is None

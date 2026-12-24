@@ -1,6 +1,6 @@
 # CCBot customizations
 
-Version `0.1.0+custom.9` extends `ifadhf/ccbot` at
+Version `0.1.0+custom.10` extends `ifadhf/ccbot` at
 `f2019b96081a0a7aa75a4478a1ef97c7a26ca84f` (`local-patches`). It supports private
 groups for individual users and a shared group, with an independent Claude
 session for each named Telegram topic.
@@ -358,18 +358,27 @@ When Claude asks something, the topic shows the dialog text with arrow, Space,
 Tab, Enter and Esc buttons. CCBot finds the dialog by reading the tmux pane, so
 a Claude Code release that rewords its dialogs can break this: the
 `Notification` hook still sends its mention, but no buttons appear. That
-happened with Claude Code 2.1.358, which replaced the `☐` question header with
-`Ask · Header` (or `Ask  Header   Header   Submit` for several questions) and
-made the key hints lowercase.
+happened in December 2026, when Claude Code replaced the `☐` question header
+with `Ask · Header` (or `Ask  Header   Header   Submit` for several questions)
+and reworded the key hints, later also making them lowercase. A running session
+keeps the version it was started with, so topics can differ.
 
-The buttons now cover these 2.1.358 dialogs: questions (single, multiple choice
-and several tabs), plan approval, permission prompts, `/model`, `/config`,
-`/rewind`, and the "Trust this folder?" dialog. The older wording is still
-recognized. A dialog counts only when its `esc to …` hint line is at the bottom
-of the pane, so text that quotes a dialog does not bring up buttons.
+The buttons now cover these dialogs, checked on 2.1.354, 2.1.355 and 2.1.358
+(the last one for every dialog, the others for questions and Bash permission):
+questions (single, multiple choice and several tabs), plan approval, permission
+prompts, `/model`, `/config`, `/rewind`, and the "Trust this folder?" dialog.
+The older wording is still recognized. A dialog counts only when its `esc to …`
+hint line is at the bottom of the pane, so text that quotes a dialog does not
+bring up buttons.
+
+The same works in a topic that shows a background session through
+`claude attach`. If the viewer has left the session (agent view or a shell), the
+question is not in the pane and only the mention arrives; see
+[Background sessions](#background-sessions) for reattaching.
 
 To answer a question in your own words, send a normal message: Claude Code puts
-it in "Type something else" and submits it.
+it in "Type something else" and submits it. In a multiple-choice question the
+text is only ticked as an extra choice; press Enter on Next or Submit to go on.
 
 If buttons stop appearing after a Claude Code update, look for
 `No interactive UI detected` in the bot log. It prints the last lines of the

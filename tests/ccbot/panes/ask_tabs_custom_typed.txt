@@ -1,0 +1,26 @@
+
+ ▐▛███▛█   Claude Code v2.1.355
+▝▜██████▀  Haiku 5.5
+ ▝▝   ▝▝   /tmp/demo
+
+
+❯ Call the AskUserQuestion tool now with exactly two
+  questions: header "Color" "Which color?" options Red, Green;
+  header "Extras" multiSelect true "Which extras?" options
+  Icon, Shadow. Short descriptions. Do nothing else.
+
+
+
+───────────────────────────────────────────────────────────────
+  Ask  Color ✔   Extras ✔   Submit
+
+  Which extras?
+    1. [ ] Icon
+           Add an icon
+    2. [ ] Shadow
+           Add a shadow
+  ❯ 3. [✔] glow effect
+       Next
+
+  enter to confirm · ctrl+g to edit in VS Code · esc to
+  cancel

@@ -52,18 +52,22 @@ class UIPattern:
 
 # ── UI pattern definitions (order matters — first match wins) ────────────
 
-# Claude Code 2.1.358 ends every dialog with a lowercase key-hint line such as
+# Claude Code ends every dialog with a key-hint line such as
 # "↑/↓ to navigate · enter to select · esc to cancel". The hints before "esc"
-# change with the selected row, so only the last one is matched.
-_ESC_HINT = (re.compile(r"(?:^|·)\s*esc to (?:cancel|exit|go back)\s*$"),)
+# change with the selected row, so only the last one is matched. Some earlier
+# versions capitalized the keys.
+_ESC_HINT = (
+    re.compile(r"(?:^|·)\s*esc to (?:cancel|exit|go back)\s*$", re.IGNORECASE),
+)
 
-# That line is the last one on screen. The normal prompt draws at least four
-# lines below the transcript, so a quoted dialog never passes this limit.
+# Below that line there is at most the tail of a wrapped hint and the border
+# `claude attach` draws. The normal prompt draws at least four lines below the
+# transcript, so a quoted dialog never passes this limit.
 _ESC_HINT_WITHIN_LAST = 3
 
 
 def _current_dialog(name: str, *top: str) -> UIPattern:
-    """Build a pattern for a Claude Code 2.1.358+ dialog ending in _ESC_HINT."""
+    """Build a pattern for a current Claude Code dialog ending in _ESC_HINT."""
     return UIPattern(
         name=name,
         top=tuple(re.compile(regex) for regex in top),
@@ -73,7 +77,7 @@ def _current_dialog(name: str, *top: str) -> UIPattern:
 
 
 UI_PATTERNS: list[UIPattern] = [
-    # Claude Code 2.1.358+, checked against live panes (tests/ccbot/panes).
+    # Checked against live 2.1.354, 2.1.355 and 2.1.358 panes (tests/ccbot/panes).
     # One question: "Ask · Header". Several: "Ask  Header ✔   Header   Submit".
     _current_dialog("AskUserQuestion", r"^\s*Ask(?: · | {2,})\S"),
     _current_dialog("ExitPlanMode", r"^\s*Would you like to proceed\?"),
@@ -232,7 +236,8 @@ def _try_extract_from_bottom(
     """Match a pattern whose bottom line must be near the end of the pane.
 
     Only the last ``bottom_within_last`` non-empty lines may hold the bottom
-    marker; the nearest top marker above it starts the region.
+    marker; the nearest top marker above it starts the region. A marker that
+    the pane width wrapped onto the next line is matched too.
     """
     seen = 0
     bottom_idx: int | None = None
@@ -242,6 +247,11 @@ def _try_extract_from_bottom(
         if any(p.search(lines[i]) for p in pattern.bottom):
             bottom_idx = i
             break
+        if i + 1 < len(lines):
+            joined = f"{lines[i].rstrip()} {lines[i + 1].strip()}"
+            if any(p.search(joined) for p in pattern.bottom):
+                bottom_idx = i + 1
+                break
         seen += 1
         if seen >= pattern.bottom_within_last:
             return None
