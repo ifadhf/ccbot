@@ -67,6 +67,72 @@ class TestParseStatusLine:
         assert parse_status_line(sample_pane_status_line) == "Reading file src/main.py"
 
 
+_BORDER = "─" * 63
+_INPUT_BOX = (
+    f"{_BORDER}\n❯ \n{_BORDER}\n  Opus 5.6 ctx:50%\n  ⏵⏵ bypass permissions on\n"
+)
+_UPDATE_NOTICE = " " * 23 + "✔ Update installed · /restart to apply\n"
+_AGENT_PANEL = "\n  ● main\n" + "".join(
+    f"  ◯ general-purpose  Step {i} 7m 51s · ↓ 148.0k tokens\n" for i in range(9)
+)
+
+
+class TestStatusLineWithNotices:
+    """Layouts seen in topic windows on Claude Code 2.1.354 to 2.1.358."""
+
+    @pytest.mark.parametrize(
+        "between",
+        [
+            pytest.param(_UPDATE_NOTICE, id="update_notice"),
+            pytest.param("\n" + _UPDATE_NOTICE, id="blank_and_notice"),
+            pytest.param(
+                "  new task? /clear to sav… · ✔ Update installed · claude res…\n",
+                id="notice_filling_the_row",
+            ),
+            pytest.param("  ⎿  Tip: Run tasks in the cloud\n\n", id="tip"),
+            pytest.param(
+                "  ⎿  Skills restored (sample-skill,\n     another-skill)\n\n"
+                + _UPDATE_NOTICE,
+                id="wrapped_note_and_notice",
+            ),
+            pytest.param(
+                "  ⎿  ☐ Step one\n" + "     ☐ Next step\n" * 8 + "\n", id="task_list"
+            ),
+        ],
+    )
+    def test_finished_line_found_above_notices(self, between: str):
+        pane = (
+            "● All done.\n\n✻ Worked for 3m 17s · done 23.03\n" + between + _INPUT_BOX
+        )
+        assert parse_status_line(pane) == "Worked for 3m 17s · done 23.03"
+
+    def test_agent_panel_below_the_input_box(self):
+        pane = (
+            "● Working on it.\n\n✽ Symbioting… (14m 26s · ↓ 14.7k tokens)\n"
+            + _UPDATE_NOTICE
+            + _INPUT_BOX
+            + _AGENT_PANEL
+        )
+        assert parse_status_line(pane) == "Symbioting… (14m 26s · ↓ 14.7k tokens)"
+        assert strip_pane_chrome(pane.split("\n"))[-1] == _UPDATE_NOTICE.rstrip("\n")
+
+    def test_asterisk_spinner_frame(self):
+        pane = "● Hi\n\n* Billowing… (3s · ↓ 211 tokens)\n\n" + _INPUT_BOX
+        assert parse_status_line(pane) == "Billowing… (3s · ↓ 211 tokens)"
+
+    def test_older_finished_line_above_a_new_message_is_ignored(self):
+        pane = (
+            "✻ Worked for 3m 17s · done 23.03\n\n● New message\n\n  Second part\n"
+            + _UPDATE_NOTICE
+            + _INPUT_BOX
+        )
+        assert parse_status_line(pane) is None
+
+    def test_indented_bullet_is_not_a_status(self):
+        pane = "● List\n  · first\n  · second\n" + _INPUT_BOX
+        assert parse_status_line(pane) is None
+
+
 class TestNamedPromptBorder:
     """Background session views put the session name into the prompt border."""
 

@@ -307,7 +307,7 @@ def is_bypass_warning(pane_text: str) -> bool:
 # ── Status line parsing ─────────────────────────────────────────────────
 
 # Spinner characters Claude Code uses in its status line
-STATUS_SPINNERS = frozenset(["·", "✻", "✽", "✶", "✳", "✢"])
+STATUS_SPINNERS = frozenset(["·", "✻", "✽", "✶", "✳", "✢", "*"])
 
 
 # A prompt border that carries a session name, as background session views
@@ -329,14 +329,42 @@ def _is_chrome_separator(stripped: str) -> bool:
     return bool(_RE_NAMED_BORDER.fullmatch(stripped)) and stripped.count("─") >= 10
 
 
+# First character of the input box: normal prompt or "!" bash mode.
+_INPUT_MARKERS = ("❯", "!")
+
+
+def _find_prompt_top(lines: list[str]) -> int | None:
+    """Return the index of the border above Claude Code's input box.
+
+    The box sits between two borders. Agent and background task panels can
+    follow it, so its distance from the bottom varies. Without a complete box,
+    fall back to the topmost border in the last 10 lines.
+    """
+    borders = [
+        i
+        for i, line in enumerate(lines)
+        if line.startswith("─") and _is_chrome_separator(line.strip())
+    ]
+    for top, bottom in reversed(list(zip(borders, borders[1:]))):
+        if bottom - top > 1 and lines[top + 1].startswith(_INPUT_MARKERS):
+            return top
+
+    for i in range(max(0, len(lines) - 10), len(lines)):
+        if _is_chrome_separator(lines[i].strip()):
+            return i
+    return None
+
+
 def parse_status_line(pane_text: str) -> str | None:
     """Extract the Claude Code status line from terminal output.
 
-    The status line (spinner + working text) appears immediately above
-    the chrome separator (a full line of ``─`` characters, optionally with
-    a session name in it).  We locate
-    the separator first, then check the line just above it — this avoids
-    false positives from ``·`` bullets in Claude's regular output.
+    The status line is the spinner line while Claude works ("✽ Working… (3s)")
+    and the summary once it finishes ("✻ Worked for 3m 17s · done 23.03"). It
+    is the last block above the input box and starts in the first column.
+    Indented lines may follow it: tips, the task list, or a notice such as
+    "✔ Update installed". Every other block also starts in the first column
+    ("●", "❯"), so the first such line decides, and ``·`` bullets inside
+    Claude's output never match.
 
     Returns the text after the spinner, or None if no status line found.
     """
@@ -344,26 +372,15 @@ def parse_status_line(pane_text: str) -> str | None:
         return None
 
     lines = pane_text.split("\n")
-
-    # Find the chrome separator: topmost ──── line in the last 10 lines
-    chrome_idx: int | None = None
-    search_start = max(0, len(lines) - 10)
-    for i in range(search_start, len(lines)):
-        if _is_chrome_separator(lines[i].strip()):
-            chrome_idx = i
-            break
-
-    if chrome_idx is None:
+    prompt_top = _find_prompt_top(lines)
+    if prompt_top is None:
         return None  # No chrome visible — can't determine status
 
-    # Check lines just above the separator (skip blanks, up to 4 lines)
-    for i in range(chrome_idx - 1, max(chrome_idx - 5, -1), -1):
-        line = lines[i].strip()
-        if not line:
+    for line in reversed(lines[:prompt_top]):
+        if not line.strip() or line[0].isspace():
             continue
         if line[0] in STATUS_SPINNERS:
             return line[1:].strip()
-        # First non-empty line above separator isn't a spinner → no status
         return None
     return None
 
@@ -408,14 +425,11 @@ def strip_pane_chrome(lines: list[str]) -> list[str]:
           [Opus 4.6] Context: 34%
           ⏵⏵ bypass permissions…
 
-    This function finds the topmost ``────`` separator in the last 10 lines
-    and strips everything from there down.
+    This function finds the border above the input box and strips everything
+    from there down.
     """
-    search_start = max(0, len(lines) - 10)
-    for i in range(search_start, len(lines)):
-        if _is_chrome_separator(lines[i].strip()):
-            return lines[:i]
-    return lines
+    prompt_top = _find_prompt_top(lines)
+    return lines if prompt_top is None else lines[:prompt_top]
 
 
 def extract_bash_output(pane_text: str, command: str) -> str | None:

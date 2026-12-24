@@ -78,6 +78,14 @@ _tool_msg_ids: dict[tuple[str, int, int], int] = {}
 # Status message tracking: (user_id, thread_id_or_0) -> (message_id, window_id, last_text)
 _status_msg_info: dict[tuple[int, int], tuple[int, str, str]] = {}
 
+# A running status counts seconds and tokens, so its text differs on every poll.
+# All topics of a group share Telegram's 20 messages per minute (edits count),
+# so a change in the counters alone is sent at most this often.
+STATUS_REFRESH_INTERVAL = 30.0  # seconds
+
+# When a status was last queued: (user_id, thread_id_or_0) -> time.monotonic()
+_status_refreshed_at: dict[tuple[int, int], float] = {}
+
 # Flood control: user_id -> monotonic time when ban expires
 _flood_until: dict[int, float] = {}
 
@@ -689,7 +697,11 @@ async def enqueue_status_update(
     status_text: str | None,
     thread_id: int | None = None,
 ) -> None:
-    """Enqueue status update. Skipped if text unchanged or during flood control."""
+    """Enqueue status update.
+
+    Skipped if the text is unchanged, if only the counters of a running status
+    changed within STATUS_REFRESH_INTERVAL, or during flood control.
+    """
     # Don't enqueue during flood control — they'd just be dropped
     flood_end = _flood_until.get(user_id, 0)
     if flood_end > time.monotonic():
@@ -700,9 +712,17 @@ async def enqueue_status_update(
     # Deduplicate: skip if text matches what's already displayed
     if status_text:
         skey = (user_id, tid)
+        now = time.monotonic()
         info = _status_msg_info.get(skey)
-        if info and info[1] == window_id and info[2] == status_text:
-            return
+        if info and info[1] == window_id:
+            if info[2] == status_text:
+                return
+            # "Working… (3s · ↓ 10 tokens)": only the part in parentheses moves
+            same_activity = info[2].split(" (")[0] == status_text.split(" (")[0]
+            refreshed_at = _status_refreshed_at.get(skey, 0.0)
+            if same_activity and now - refreshed_at < STATUS_REFRESH_INTERVAL:
+                return
+        _status_refreshed_at[skey] = now
 
     queue = get_or_create_queue(bot, user_id)
 
@@ -723,6 +743,7 @@ def clear_status_msg_info(user_id: int, thread_id: int | None = None) -> None:
     """Clear status message tracking for a user (and optionally a specific thread)."""
     skey = (user_id, thread_id or 0)
     _status_msg_info.pop(skey, None)
+    _status_refreshed_at.pop(skey, None)
 
 
 def clear_tool_msg_ids_for_topic(user_id: int, thread_id: int | None = None) -> None:

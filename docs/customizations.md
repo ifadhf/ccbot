@@ -1,6 +1,6 @@
 # CCBot customizations
 
-Version `0.1.0+custom.10` extends `ifadhf/ccbot` at
+Version `0.1.0+custom.11` extends `ifadhf/ccbot` at
 `f2019b96081a0a7aa75a4478a1ef97c7a26ca84f` (`local-patches`). It supports private
 groups for individual users and a shared group, with an independent Claude
 session for each named Telegram topic.
@@ -384,6 +384,24 @@ If buttons stop appearing after a Claude Code update, look for
 `No interactive UI detected` in the bot log. It prints the last lines of the
 pane. Capture the dialog into `tests/ccbot/panes/` and adjust `UI_PATTERNS` in
 `terminal_parser.py`.
+
+## Working and finished status
+
+Each topic shows Claude's status line: `Working… (3s · ↓ 211 tokens)` while it
+runs and `Worked for 3m 17s · done 23.03` when it finishes. It is one message
+that is edited in place, and it is removed when the next message is sent to the
+topic.
+
+CCBot reads the line from the pane, above the input box. Claude Code may put
+other lines in between (`✔ Update installed · /restart to apply`, a tip, the
+task list) and an agent list below the box. Both used to hide the status, so the
+finished line was often missing; they are now skipped.
+
+While Claude works, the counters change every second. A change in the counters
+alone is sent at most every 30 seconds, because all topics of a group share
+Telegram's limit of 20 messages per minute and edits count too. A new activity
+or the finished line is sent at once. After a bot restart, an idle topic gets
+its last finished line once more.
 
 ## Notification mentions
 
