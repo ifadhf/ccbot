@@ -6,6 +6,10 @@ Runs an async polling loop that:
   3. Reads new JSONL lines from each session file using byte-offset tracking.
   4. Parses entries via TranscriptParser and emits NewMessage objects to a callback.
 
+A newly seen session starts at the first entry written since the session_map
+check before it appeared, so a reply that lands before the first poll is still
+delivered while the history of a resumed session is not.
+
 Optimizations: mtime cache skips unchanged files; byte offset avoids re-reading.
 
 Key classes: SessionMonitor, NewMessage, SessionInfo.
@@ -14,7 +18,9 @@ Key classes: SessionMonitor, NewMessage, SessionInfo.
 import asyncio
 import json
 import logging
+import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Awaitable
 
@@ -27,6 +33,44 @@ from .transcript_parser import TranscriptParser
 from .utils import read_cwd_from_jsonl
 
 logger = logging.getLogger(__name__)
+
+# First tail size read when looking for a new session's start offset (doubles)
+_START_SCAN_BYTES = 256 * 1024
+
+
+def _entry_timestamp(line: bytes) -> float | None:
+    """Return the epoch time of a JSONL entry, or None if it carries none."""
+    try:
+        entry = json.loads(line)
+        return datetime.fromisoformat(entry["timestamp"]).timestamp()
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def find_start_offset(file_path: Path, since: float) -> int:
+    """Return the byte offset just after the last entry written before `since`.
+
+    Reads backwards in growing tails, so resuming a very large transcript does
+    not parse all of it. Entries without a timestamp never end the search.
+    """
+    with file_path.open("rb") as f:
+        size = f.seek(0, 2)
+        tail = _START_SCAN_BYTES
+        while True:
+            start = max(0, size - tail)
+            f.seek(start)
+            lines = f.read(size - start).splitlines(keepends=True)
+            # The first line of a partial tail is probably cut in the middle
+            first_whole = 1 if start > 0 else 0
+            end = size
+            for line in reversed(lines[first_whole:]):
+                timestamp = _entry_timestamp(line)
+                if timestamp is not None and timestamp < since:
+                    return end
+                end -= len(line)
+            if start == 0:
+                return 0
+            tail *= 2
 
 
 @dataclass
@@ -84,6 +128,10 @@ class SessionMonitor:
         self._last_session_map: dict[str, str] = {}  # window_key -> session_id
         # In-memory mtime cache for quick file change detection (not persisted)
         self._file_mtimes: dict[str, float] = {}  # session_id -> last_seen_mtime
+        # When session_map was last checked, and for each session in it that is
+        # not tracked yet, the check before it appeared (epoch seconds)
+        self._map_checked_at = time.time()
+        self._new_since: dict[str, float] = {}
 
     def set_message_callback(
         self, callback: Callable[[NewMessage], Awaitable[None]]
@@ -315,23 +363,23 @@ class SessionMonitor:
                 tracked = self.state.get_session(session_info.session_id)
 
                 if tracked is None:
-                    # For new sessions, initialize offset to end of file
-                    # to avoid re-processing old messages
-                    try:
-                        file_size = session_info.file_path.stat().st_size
-                        current_mtime = session_info.file_path.stat().st_mtime
-                    except OSError:
-                        file_size = 0
-                        current_mtime = 0.0
+                    # Skip old history, but keep what was written since the
+                    # session appeared: a quick first reply can be complete
+                    # before this poll. Then fall through and read it.
+                    since = self._new_since.get(session_info.session_id, time.time())
                     tracked = TrackedSession(
                         session_id=session_info.session_id,
                         file_path=str(session_info.file_path),
-                        last_byte_offset=file_size,
+                        last_byte_offset=await asyncio.to_thread(
+                            find_start_offset, session_info.file_path, since
+                        ),
                     )
                     self.state.update_session(tracked)
-                    self._file_mtimes[session_info.session_id] = current_mtime
-                    logger.info(f"Started tracking session: {session_info.session_id}")
-                    continue
+                    logger.info(
+                        "Started tracking session: %s (offset %d)",
+                        session_info.session_id,
+                        tracked.last_byte_offset,
+                    )
 
                 # Check mtime + file size to see if file has changed
                 try:
@@ -409,7 +457,8 @@ class SessionMonitor:
         """Repoint session_map when a transcript says it continued in a new session.
 
         The next poll picks up the new id through the normal session_map
-        change path and starts tracking the new transcript from its end.
+        change path and starts tracking the new transcript, skipping entries
+        older than this poll.
         """
         from .session import session_manager
 
@@ -489,6 +538,8 @@ class SessionMonitor:
 
         Returns current session_map for further processing.
         """
+        previous_check = self._map_checked_at
+        self._map_checked_at = time.time()
         current_map = await self._load_current_session_map()
 
         sessions_to_remove: set[str] = set()
@@ -528,6 +579,12 @@ class SessionMonitor:
                 self.state.remove_session(session_id)
                 self._file_mtimes.pop(session_id, None)
             self.state.save_if_dirty()
+
+        self._new_since = {
+            session_id: self._new_since.get(session_id, previous_check)
+            for session_id in current_map.values()
+            if self.state.get_session(session_id) is None
+        }
 
         # Update last known map
         self._last_session_map = current_map

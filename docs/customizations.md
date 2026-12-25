@@ -280,6 +280,16 @@ hook ignores its `SessionStart`, `Stop` and `Notification` events. `/clear`,
 resume, and background sessions are not affected. A Claude started in its own
 tmux pane is not nested.
 
+## First reply in a new session
+
+A short first reply can be complete before the monitor's first look at the new
+transcript. The monitor used to start at the end of the file, so that reply
+never reached Telegram, although the finished notification did. It now starts at
+the first entry written since the `session_map.json` check before the session
+appeared. History from a resumed session is older than that and is not sent
+again. A session that starts while the bot is down is still read only from the
+time the bot starts.
+
 ## Background sessions
 
 A topic can show a Claude Code background session (started with `claude --bg`,
