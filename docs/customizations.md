@@ -266,6 +266,20 @@ are delayed instead of lost:
 - At startup the bot keeps retrying its first Telegram request instead of
   exiting, and a failure to register the command menu no longer stops it.
 
+## Nested Claude sessions
+
+An agent can start another Claude from a tool call, for example `claude -p` in
+Bash. That child inherits the topic's tmux pane, and its hooks used to replace
+the topic's session: `/history` showed nothing, replies stopped reaching
+Telegram until the next `SessionStart` of the real session, and the topic got a
+false "finished" notification.
+
+The hook now walks up its process tree. If the Claude that fired it runs inside
+another Claude session (both recorded in `~/.claude/sessions/<pid>.json`), the
+hook ignores its `SessionStart`, `Stop` and `Notification` events. `/clear`,
+resume, and background sessions are not affected. A Claude started in its own
+tmux pane is not nested.
+
 ## Background sessions
 
 A topic can show a Claude Code background session (started with `claude --bg`,

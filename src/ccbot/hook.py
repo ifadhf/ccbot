@@ -37,6 +37,10 @@ _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 
 _CLAUDE_SETTINGS_FILE = Path.home() / ".claude" / "settings.json"
 
+# How far to walk up the process tree when looking for an enclosing session.
+# Scripts and test runners can add many levels between two Claude processes.
+_MAX_ANCESTORS = 64
+
 # The hook command suffix for detection
 _HOOK_COMMAND_SUFFIX = "ccbot hook"
 
@@ -202,6 +206,36 @@ def _bg_job_id() -> str | None:
         job_id = info.get("jobId") if isinstance(info, dict) else None
         return job_id if isinstance(job_id, str) and job_id else None
     return None
+
+
+def _is_nested_session() -> bool:
+    """Check whether this hook's Claude runs inside another Claude session.
+
+    An agent can start its own Claude from a tool call, e.g. `claude -p`. That
+    child inherits TMUX_PANE, so its hooks would claim the topic window of the
+    session that started it. The first ancestor recorded in
+    ~/.claude/sessions/<pid>.json is the session that fired the hook; a second
+    one means it is nested. Background sessions are started by the daemon, not
+    by a tool call, so they never count as nested.
+    """
+    sessions_dir = Path.home() / ".claude" / "sessions"
+    pid = os.getppid()
+    own_found = False
+    for _ in range(_MAX_ANCESTORS):
+        if pid <= 1:
+            break
+        try:
+            info = json.loads((sessions_dir / f"{pid}.json").read_text())
+        except (OSError, ValueError):
+            info = None
+        if isinstance(info, dict) and _proc_matches(pid, info.get("procStart")):
+            if own_found:
+                return True
+            if info.get("jobId"):
+                return False
+            own_found = True
+        pid = _parent_pid(pid)
+    return False
 
 
 def _is_attach_to_job(argv: list[str], job_id: str) -> bool:
@@ -1100,6 +1134,12 @@ def hook_main() -> None:
     # Validate cwd is an absolute path (if provided)
     if cwd and not os.path.isabs(cwd):
         logger.warning("cwd is not absolute: %s", cwd)
+        return
+
+    # The topic belongs to the outer session: a nested one must not take over
+    # its window mapping or announce that the topic's work is finished.
+    if _is_nested_session():
+        logger.debug("Ignoring %s from nested session %s", event, session_id)
         return
 
     if event in ("Stop", "Notification"):

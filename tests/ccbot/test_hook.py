@@ -7,7 +7,19 @@ import sys
 import pytest
 
 import ccbot.hook as hook_module
-from ccbot.hook import _UUID_RE, _is_attach_to_job, _is_hook_installed, hook_main
+from ccbot.hook import (
+    _UUID_RE,
+    _is_attach_to_job,
+    _is_hook_installed,
+    _is_nested_session,
+    hook_main,
+)
+
+
+@pytest.fixture(autouse=True)
+def _not_nested(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep results independent of the Claude session that runs the tests."""
+    monkeypatch.setattr(hook_module, "_is_nested_session", lambda: False)
 
 
 class TestUuidRegex:
@@ -281,6 +293,102 @@ class TestParkedBgSession:
         assert hook_module._proc_matches(pid, None)
         assert not hook_module._proc_matches(pid, str(int(start) + 1))
         assert not hook_module._proc_matches(2**22 + 12345, None)
+
+
+class TestNestedSession:
+    """`claude -p` run by an agent must not take over the agent's topic."""
+
+    def _setup(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path,
+        chain: list[int],
+        sessions: dict[int, dict],
+        dead: frozenset[int] = frozenset(),
+    ) -> None:
+        sessions_dir = tmp_path / ".claude" / "sessions"
+        sessions_dir.mkdir(parents=True)
+        for pid, info in sessions.items():
+            (sessions_dir / f"{pid}.json").write_text(json.dumps(info))
+        parents = dict(zip(chain, [*chain[1:], 1], strict=True))
+        monkeypatch.setattr(hook_module.Path, "home", lambda: tmp_path)
+        monkeypatch.setattr(hook_module.os, "getppid", lambda: chain[0])
+        monkeypatch.setattr(hook_module, "_parent_pid", lambda pid: parents[pid])
+        monkeypatch.setattr(
+            hook_module, "_proc_matches", lambda pid, start: pid not in dead
+        )
+
+    @pytest.mark.parametrize(
+        "sessions, expected",
+        [
+            ({200: {"sessionId": "own"}}, False),
+            ({200: {"sessionId": "own"}, 500: {"sessionId": "outer"}}, True),
+            ({200: {"sessionId": "own"}, 500: {"jobId": "1a2b3c4d"}}, True),
+            ({200: {"jobId": "1a2b3c4d"}, 500: {"sessionId": "outer"}}, False),
+            ({}, False),
+        ],
+        ids=["top-level", "nested", "nested-in-bg", "bg-session", "no-records"],
+    )
+    def test_detection(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path,
+        sessions: dict[int, dict],
+        expected: bool,
+    ) -> None:
+        self._setup(monkeypatch, tmp_path, [100, 200, 300, 400, 500, 600], sessions)
+        assert _is_nested_session() is expected
+
+    def test_finds_outer_session_through_deep_process_tree(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ) -> None:
+        self._setup(
+            monkeypatch,
+            tmp_path,
+            list(range(100, 130)),
+            {101: {"sessionId": "own"}, 128: {"sessionId": "outer"}},
+        )
+        assert _is_nested_session()
+
+    def test_stale_record_of_reused_pid_is_ignored(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ) -> None:
+        self._setup(
+            monkeypatch,
+            tmp_path,
+            [100, 200, 300],
+            {200: {"sessionId": "own"}, 300: {"sessionId": "gone"}},
+            dead=frozenset({300}),
+        )
+        assert not _is_nested_session()
+
+    @pytest.mark.parametrize("event", ["SessionStart", "Stop", "Notification"])
+    def test_hook_ignores_nested_events(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path, event: str
+    ) -> None:
+        from unittest.mock import MagicMock
+
+        original = {"ccbot:@5": {"session_id": "outer", "cwd": "/p"}}
+        map_file = tmp_path / "session_map.json"
+        map_file.write_text(json.dumps(original))
+        notify = MagicMock()
+        monkeypatch.setenv("CCBOT_DIR", str(tmp_path))
+        monkeypatch.setenv("TMUX_PANE", "%5")
+        monkeypatch.setattr(hook_module, "_is_nested_session", lambda: True)
+        monkeypatch.setattr(
+            hook_module, "_get_tmux_window", lambda: ("ccbot", "@5", "project")
+        )
+        monkeypatch.setattr(hook_module, "_notify_telegram", notify)
+        monkeypatch.setattr(sys, "argv", ["ccbot", "hook"])
+        payload = {
+            "session_id": "22222222-3333-4444-8555-666666666666",
+            "cwd": "/p/lab",
+            "hook_event_name": event,
+        }
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+        hook_main()
+        assert json.loads(map_file.read_text()) == original
+        notify.assert_not_called()
 
 
 def _telegram_http_error(code: int, body: dict, method: str = "sendMessage"):

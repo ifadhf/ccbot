@@ -46,7 +46,7 @@ window_display_names: dict[str, str]  # window_id → window_name (for display)
 ```
 
 - Storage: `session_map.json`
-- Written when: Claude Code's `SessionStart` hook fires
+- Written when: Claude Code's `SessionStart` hook fires, except for a Claude started inside another Claude session (e.g. `claude -p` from a tool call)
 - Property: one window maps to one session; session_id changes after `/clear`
 - Purpose: SessionMonitor uses this mapping to decide which sessions to watch
 
