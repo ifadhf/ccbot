@@ -55,6 +55,10 @@ Incoming updates are processed in order within a topic and in parallel between t
 
 **New session start**: A session that is not tracked yet starts after the last entry older than the session_map check before it appeared (`find_start_offset`), not at end of file. A quick first reply can be complete before the first poll sees the transcript; resumed history stays unsent.
 
+## Progress Notes
+
+Claude Code stores the progress notes it shows in the terminal as `thinking` blocks in entries with `thinkingDisplay: "updates"`. `parse_entries` returns the non-empty ones as `text`, so `CCBOT_SHOW_THINKING=false` does not hide them.
+
 ## No Message Truncation
 
 Historical messages (tool_use summaries, tool_result text, user/assistant messages) are always kept in full — no character-level truncation at the parsing layer. Long text is handled exclusively at the send layer: `split_message` splits by Telegram's 4096-character limit; real-time messages get `[1/N]` text suffixes, history pages get inline keyboard navigation.

@@ -389,6 +389,33 @@ class TestParseEntries:
         assert EXPQUOTE_END in result[0].text
         assert "reasoning here" in result[0].text
 
+    def test_progress_update_is_text(self, make_jsonl_entry, make_thinking_block):
+        """Claude Code stores the progress notes it shows as thinking blocks."""
+        entry = make_jsonl_entry("assistant", [make_thinking_block("Tests pass.\n\n")])
+        entry["thinkingDisplay"] = "updates"
+        result, _ = TranscriptParser.parse_entries([entry])
+        assert [(e.role, e.content_type, e.text) for e in result] == [
+            ("assistant", "text", "Tests pass.")
+        ]
+
+    @pytest.mark.parametrize(
+        ("display", "thinking"),
+        [
+            ("updates", ""),
+            ("updates", "\n"),
+            ("full", "reasoning"),
+            (None, "reasoning"),
+        ],
+    )
+    def test_other_thinking_stays_thinking(
+        self, make_jsonl_entry, make_thinking_block, display, thinking
+    ):
+        entry = make_jsonl_entry("assistant", [make_thinking_block(thinking)])
+        if display is not None:
+            entry["thinkingDisplay"] = display
+        result, _ = TranscriptParser.parse_entries([entry])
+        assert [e.content_type for e in result] == ["thinking"]
+
     def test_local_command_with_stdout(self, make_jsonl_entry, make_text_block):
         xml = (
             "<command-name>/status</command-name>"

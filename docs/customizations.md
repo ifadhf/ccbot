@@ -56,7 +56,8 @@ the unsupported-content reply, and `ccbot files`/`send-file` refuse to run.
 The hook installer preserves unrelated Claude settings and installs
 `SessionStart`, `Stop`, and `Notification` hooks. Completion notifications mention
 the recorded topic owner. The three display flags above suppress prompt echoes,
-tool-call details, and thinking output.
+tool-call details, and thinking output. Progress notes are not thinking output
+(see [Progress notes while Claude works](#progress-notes-while-claude-works)).
 
 ## Topics and ownership
 
@@ -311,6 +312,15 @@ the first entry written since the `session_map.json` check before the session
 appeared. History from a resumed session is older than that and is not sent
 again. A session that starts while the bot is down is still read only from the
 time the bot starts.
+
+## Progress notes while Claude works
+
+Between tool calls, Claude Code shows short progress notes in the terminal,
+marked `· summary`. The transcript stores them as `thinking` blocks in entries
+with `thinkingDisplay: "updates"`, so `CCBOT_SHOW_THINKING=false` used to hide
+them from Telegram. They are now sent as normal messages and listed in
+`/history`, whatever that flag says. The flag still controls all other thinking,
+including the empty blocks that Claude Code writes much more often.
 
 ## Background sessions
 

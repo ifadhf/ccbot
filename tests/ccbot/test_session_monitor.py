@@ -213,6 +213,28 @@ class TestNewSessionStart:
         assert await self._poll(monitor) == []
 
     @pytest.mark.asyncio
+    async def test_progress_notes_are_delivered_with_thinking_hidden(
+        self, monitor, project, make_jsonl_entry, make_thinking_block, monkeypatch
+    ):
+        monkeypatch.setattr(session_monitor.config, "show_thinking", False)
+        self.session_map["@1"] = "s"
+        with (project / "s.jsonl").open("w") as f:
+            for display, thinking in (
+                ("updates", ""),
+                ("updates", "Tests pass, deploying next."),
+                (None, "private reasoning"),
+            ):
+                entry = make_jsonl_entry(
+                    content=[make_thinking_block(thinking)],
+                    timestamp=_iso(time.time()),
+                )
+                if display:
+                    entry["thinkingDisplay"] = display
+                f.write(json.dumps(entry) + "\n")
+
+        assert await self._poll(monitor) == ["Tests pass, deploying next."]
+
+    @pytest.mark.asyncio
     async def test_transcript_created_some_polls_after_the_session(
         self, monitor, write
     ):

@@ -75,6 +75,8 @@ class TranscriptParser:
     _NO_CONTENT_PLACEHOLDER = "(no content)"
     _INTERRUPTED_TEXT = "[Request interrupted by user for tool use]"
     _MAX_SUMMARY_LENGTH = 200
+    # thinkingDisplay value of entries whose thinking block holds a progress note
+    _PROGRESS_DISPLAY = "updates"
 
     @staticmethod
     def parse_line(line: str) -> dict | None:
@@ -574,7 +576,22 @@ class TranscriptParser:
 
                     elif btype == "thinking":
                         thinking_text = block.get("thinking", "")
-                        if thinking_text:
+                        note = thinking_text.strip()
+                        if note and data.get("thinkingDisplay") == (
+                            cls._PROGRESS_DISPLAY
+                        ):
+                            # A progress note that Claude Code shows in the
+                            # terminal like a reply, not hidden reasoning
+                            result.append(
+                                ParsedEntry(
+                                    role="assistant",
+                                    text=note,
+                                    content_type="text",
+                                    timestamp=entry_timestamp,
+                                )
+                            )
+                            has_text = True
+                        elif thinking_text:
                             quoted = cls._format_expandable_quote(thinking_text)
                             result.append(
                                 ParsedEntry(
