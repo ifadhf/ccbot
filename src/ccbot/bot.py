@@ -17,11 +17,15 @@ Core responsibilities:
   - Automatic cleanup: closing a topic kills the associated window
     (topic_closed_handler). Unsupported content (stickers, etc.)
     is rejected with a warning (unsupported_content_handler).
-  - Bot lifecycle management: post_init, post_shutdown, create_bot.
+  - Bot lifecycle management: post_init, post_stop, post_shutdown, create_bot.
+
+The connection to Telegram is often slow. Handlers therefore type into tmux
+first and talk to Telegram afterwards, and calls nobody has to wait for
+(button answers, confirmations, the typing indicator) run in the background.
 
 Handler modules (in handlers/):
   - callback_data: Callback data constants
-  - message_queue: Per-user message queue management
+  - message_queue: Per-topic message queue management
   - message_sender: Safe message sending helpers
   - history: Message history pagination
   - directory_browser: Directory browser UI
@@ -39,18 +43,23 @@ import re
 import secrets
 import time
 from pathlib import Path
+from typing import Any
 
 from telegram import (
     Bot,
     BotCommand,
     BotCommandScopeAllGroupChats,
+    CallbackQuery,
+    Chat,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaDocument,
+    Message,
     Update,
+    User,
 )
 from telegram.constants import ChatAction
-from telegram.error import TelegramError
+from telegram.error import RetryAfter, TelegramError
 from telegram.ext import (
     AIORateLimiter,
     Application,
@@ -124,36 +133,40 @@ from .handlers.directory_browser import (
 from .handlers.history import send_history
 from .handlers.interactive_ui import (
     INTERACTIVE_TOOL_NAMES,
-    clear_interactive_mode,
     clear_interactive_msg,
-    get_interactive_msg_id,
+    drop_outdated_prompt,
     get_interactive_window,
-    handle_interactive_ui,
-    set_interactive_mode,
 )
 from .handlers.message_queue import (
+    MessageTask,
     clear_status_msg_info,
+    drain_queues,
     enqueue_content_message,
+    enqueue_prompt,
     enqueue_status_update,
-    get_message_queue,
+    output_policy,
     shutdown_workers,
 )
 from .handlers.message_sender import (
-    NO_LINK_PREVIEW,
+    edit_with_fallback,
     is_transient_network_error,
+    retry_transient,
+    run_in_background,
     safe_edit,
     safe_reply,
     safe_send,
     send_with_fallback,
+    wait_background,
 )
 from .handlers.response_builder import build_response_parts
-from .handlers.status_polling import status_poll_loop
-from .markdown_v2 import convert_markdown
-from .routing import conversation_id, get_topic_data
+from .handlers.status_polling import status_poll_loop, topic_probe_loop
+from .routing import TopicUpdateProcessor, conversation_id, get_topic_data
+from .routing import get_thread_id as _get_thread_id
 from .recovery import cancel_recovery, prepare_recovery, recover_sessions, recover_topic
 from .screenshot import text_to_image
 from .session import session_manager
 from .session_monitor import NewMessage, SessionMonitor
+from .telegram_request import build_requests
 from .terminal_parser import extract_bash_output, is_bypass_warning, is_interactive_ui
 from .tmux_manager import tmux_manager
 from .transcribe import close_client as close_transcribe_client
@@ -165,13 +178,25 @@ logger = logging.getLogger(__name__)
 # Session monitor instance
 session_monitor: SessionMonitor | None = None
 
-# Status polling task
-_status_poll_task: asyncio.Task | None = None
+# Status polling and topic probe tasks
+_poll_tasks: list[asyncio.Task] = []
 
-# Serialize automatic creation so repeated updates cannot create two sessions.
-_fixed_workspace_lock = asyncio.Lock()
+# Topics are set up in parallel. Hold this lock while creating, listing or
+# choosing windows, so no topic picks a window that another one is about to
+# bind. Never wait for Telegram while holding it.
+_setup_lock = asyncio.Lock()
+
+# New windows that still wait for their SessionStart hook before they are bound
+_starting_windows: set[str] = set()
+
+# Seconds to wait for the command menu at startup, and for queued output and
+# running Telegram calls when the bot stops.
+COMMAND_MENU_TIMEOUT = 10.0
+STOP_DRAIN_TIMEOUT = 10.0
+STOP_BACKGROUND_TIMEOUT = 2.0
 
 # Replies for setup pickers (directory, session, permission mode).
+PICKER_UNSEEN_KEY = "_picker_unseen"  # See _send_first_picker
 CHOICE_EXPIRED = "This choice has expired. Send a message to start again."
 SETUP_OWNER_ONLY = "Only the person who started this setup can choose."
 BYPASS_WARNING_NOTICE = (
@@ -198,19 +223,29 @@ def is_user_allowed(user_id: int | None) -> bool:
     return user_id is not None and config.is_user_allowed(user_id)
 
 
-def _get_thread_id(update: Update) -> int | None:
-    """Extract thread_id from an update, returning None if not in a named topic."""
-    msg = update.message or (
-        update.callback_query.message if update.callback_query else None
-    )
-    if msg is None:
-        return None
-    tid = getattr(msg, "message_thread_id", None)
-    if tid is None and getattr(msg, "forum_topic_created", None):
-        tid = msg.message_id
-    if tid is None or tid == 1:
-        return None
-    return tid
+def _answer(query: CallbackQuery, *args: Any, **kwargs: Any) -> None:
+    """Answer a button press without waiting for Telegram.
+
+    An answer is only feedback. It must neither delay nor cancel the action
+    behind the button, also when the query has expired by now.
+    """
+    run_in_background(query.answer(*args, **kwargs), "Button answer")
+
+
+# Topics whose typing indicator is on its way: (chat_id, thread_id)
+_typing: set[tuple[int, int | None]] = set()
+
+
+def _show_typing(chat: Chat, thread_id: int | None) -> None:
+    """Show the typing indicator without waiting, one request per topic."""
+    key = (chat.id, thread_id)
+    if key in _typing:
+        return
+    _typing.add(key)
+    run_in_background(
+        chat.send_action(ChatAction.TYPING, message_thread_id=thread_id),
+        "Typing indicator",
+    ).add_done_callback(lambda _: _typing.discard(key))
 
 
 async def ignore_general_topic(
@@ -236,7 +271,11 @@ async def ignore_general_topic(
 async def enforce_topic_owner(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """Authorize all topic input before commands, media, and callbacks run."""
+    """Authorize all topic input before commands, media, and callbacks run.
+
+    Must not wait for Telegram: an exception from a slow call would replace
+    ApplicationHandlerStop and let the refused update through.
+    """
     if not config.topic_owner_lock:
         return
     chat, user, message = (
@@ -262,15 +301,15 @@ async def enforce_topic_owner(
     )
     if owner is None and not can_claim:
         if query:
-            await query.answer("Send a message in this topic first.", show_alert=True)
+            _answer(query, "Send a message in this topic first.", show_alert=True)
         raise ApplicationHandlerStop
     owner = session_manager.claim_topic(
         chat.id, thread_id, user.id, user.username, user.first_name
     )
     if owner["user_id"] != user.id:
         if query:
-            await query.answer(
-                "Only the topic owner can use this session.", show_alert=True
+            _answer(
+                query, "Only the topic owner can use this session.", show_alert=True
             )
         raise ApplicationHandlerStop
     if query:
@@ -278,20 +317,32 @@ async def enforce_topic_owner(
         route_id = conversation_id(user.id, chat.id)
         bound = session_manager.get_window_for_thread(route_id, thread_id)
         if any(wid != bound for wid in re.findall(r"@\d+", query.data or "")):
-            await query.answer(
-                "This control belongs to another session.", show_alert=True
-            )
+            _answer(query, "This control belongs to another session.", show_alert=True)
             raise ApplicationHandlerStop
     if message.forum_topic_created:
         if config.fixed_workdir:
             return  # The creation handler starts the session without a picker.
         raise ApplicationHandlerStop
     if not query and can_claim and not owner.get("announced"):
-        label = (
-            f"@{user.username}"
-            if user.username
-            else f"[pemilik](tg://user?id={user.id})"
-        )
+        _announce_owner(message, key, owner, user)
+
+
+# Topics whose owner notice is on its way: "chat_id:thread_id"
+_announcing: set[str] = set()
+
+
+def _announce_owner(
+    message: Message, key: str, owner: dict[str, Any], user: User
+) -> None:
+    """Say once who owns the topic, without delaying the message itself."""
+    if key in _announcing:
+        return
+    _announcing.add(key)
+    label = (
+        f"@{user.username}" if user.username else f"[pemilik](tg://user?id={user.id})"
+    )
+
+    async def announce() -> None:
         try:
             await safe_reply(message, f"🔒 Topik ini milik {label}.", do_quote=True)
         except TelegramError:
@@ -299,12 +350,19 @@ async def enforce_topic_owner(
         else:
             owner["announced"] = True
             session_manager._save_state()
+        finally:
+            _announcing.discard(key)
+
+    run_in_background(announce(), "Owner notice")
 
 
 async def require_recovered_topic(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """Keep failed restores from falling through to fresh-session creation."""
+    """Keep failed restores from falling through to fresh-session creation.
+
+    Like enforce_topic_owner, must not wait for Telegram.
+    """
     if not config.session_recovery:
         return
     user, chat, message = (
@@ -334,9 +392,9 @@ async def require_recovered_topic(
         return
     text = "This conversation needs recovery. Use /recover to retry, or /unbind to start a new one."
     if update.callback_query:
-        await update.callback_query.answer(text, show_alert=True)
+        _answer(update.callback_query, text, show_alert=True)
     else:
-        await safe_reply(message, text)
+        run_in_background(safe_reply(message, text), "Recovery notice")
     raise ApplicationHandlerStop
 
 
@@ -404,55 +462,62 @@ async def _ensure_fixed_topic_window(
     ):
         return None
     route_id = conversation_id(user.id, chat.id)
-    async with _fixed_workspace_lock:
-        if (
-            config.session_recovery
-            and f"{route_id}:{thread_id}" in session_manager.pending_recoveries
-        ):
-            await safe_reply(
-                message, "Use /recover to restore this topic's saved conversation."
+    async with _setup_lock:
+        wid, refusal = await _bind_fixed_window(message, route_id, thread_id, chat.id)
+    if refusal:
+        await safe_reply(message, refusal)
+        return None
+    assert wid is not None
+    if not await session_manager.wait_for_session_map_entry(wid, timeout=30.0):
+        await safe_reply(
+            message,
+            "The session is still starting. Please resend your message shortly.",
+        )
+        return None
+    return wid
+
+
+async def _bind_fixed_window(
+    message: Message, route_id: int, thread_id: int, chat_id: int
+) -> tuple[str | None, str]:
+    """Find or create the topic's window. Returns (window ID, refusal text).
+
+    Runs under _setup_lock, so it only touches tmux and local state.
+    """
+    if (
+        config.session_recovery
+        and f"{route_id}:{thread_id}" in session_manager.pending_recoveries
+    ):
+        return None, "Use /recover to restore this topic's saved conversation."
+    wid = session_manager.get_window_for_thread(route_id, thread_id)
+    if wid and not await tmux_manager.find_window_by_id(wid):
+        if session_manager.release_lost_binding(route_id, thread_id):
+            return (
+                None,
+                "The session stopped. Use /recover to resume its saved conversation.",
             )
-            return None
-        wid = session_manager.get_window_for_thread(route_id, thread_id)
-        if wid and not await tmux_manager.find_window_by_id(wid):
-            if session_manager.release_lost_binding(route_id, thread_id):
-                await safe_reply(
-                    message,
-                    "The session stopped. Use /recover to resume its saved conversation.",
-                )
-                return None
-            wid = None  # Unbound: start a fresh session in the workspace below.
-        if wid is None:
-            if not config.fixed_workdir.is_dir():
-                await safe_reply(
-                    message,
-                    "The bot's configured workspace is unavailable. Please contact its operator.",
-                )
-                return None
-            topic = message.forum_topic_created
-            # Always Normal: the fixed workspace never shows the permission
-            # picker, even with CCBOT_PERMISSION_CHOICE on.
-            success, _, name, wid = await tmux_manager.create_window(
-                str(config.fixed_workdir), window_name=topic.name if topic else None
+        wid = None  # Unbound: start a fresh session in the workspace below.
+    if wid is None:
+        if not config.fixed_workdir or not config.fixed_workdir.is_dir():
+            return (
+                None,
+                "The bot's configured workspace is unavailable. Please contact its operator.",
             )
-            if not success:
-                await safe_reply(
-                    message, "Could not start this topic's session. Please try again."
-                )
-                return None
-            session_manager.set_group_chat_id(route_id, thread_id, chat.id)
-            # Launched Normal; a recycled window ID must not keep a stale mode.
-            if wid in session_manager.window_states:
-                session_manager.window_states[wid].skip_permissions = False
-            # Persist before waiting: a delayed hook must not cause a duplicate.
-            session_manager.bind_thread(route_id, thread_id, wid, window_name=name)
-        if not await session_manager.wait_for_session_map_entry(wid, timeout=30.0):
-            await safe_reply(
-                message,
-                "The session is still starting. Please resend your message shortly.",
-            )
-            return None
-        return wid
+        topic = message.forum_topic_created
+        # Always Normal: the fixed workspace never shows the permission
+        # picker, even with CCBOT_PERMISSION_CHOICE on.
+        success, _, name, wid = await tmux_manager.create_window(
+            str(config.fixed_workdir), window_name=topic.name if topic else None
+        )
+        if not success:
+            return None, "Could not start this topic's session. Please try again."
+        session_manager.set_group_chat_id(route_id, thread_id, chat_id)
+        # Launched Normal; a recycled window ID must not keep a stale mode.
+        if wid in session_manager.window_states:
+            session_manager.window_states[wid].skip_permissions = False
+        # Persist before waiting: a delayed hook must not cause a duplicate.
+        session_manager.bind_thread(route_id, thread_id, wid, window_name=name)
+    return wid, ""
 
 
 async def topic_created_handler(
@@ -501,7 +566,9 @@ async def history_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await safe_reply(update.message, "❌ No session bound to this topic.")
         return
 
-    await send_history(update.message, wid)
+    # In the background, like all replies below that follow a finished command:
+    # the next message in this topic must not wait for them.
+    run_in_background(send_history(update.message, wid), "History")
 
 
 async def screenshot_command(
@@ -536,10 +603,13 @@ async def screenshot_command(
 
     png_bytes = await text_to_image(text, with_ansi=True)
     keyboard = _build_screenshot_keyboard(wid)
-    await update.message.reply_document(
-        document=io.BytesIO(png_bytes),
-        filename="screenshot.png",
-        reply_markup=keyboard,
+    run_in_background(
+        update.message.reply_document(
+            document=io.BytesIO(png_bytes),
+            filename="screenshot.png",
+            reply_markup=keyboard,
+        ),
+        "Screenshot",
     )
 
 
@@ -663,7 +733,7 @@ async def esc_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     # Send Escape control character (no enter)
     await tmux_manager.send_keys(w.window_id, "\x1b", enter=False)
-    await safe_reply(update.message, "⎋ Sent Escape")
+    run_in_background(safe_reply(update.message, "⎋ Sent Escape"), "Confirmation")
 
 
 def _parse_permission_mode(pane_text: str) -> str:
@@ -715,9 +785,12 @@ async def mode_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await asyncio.sleep(0.7)
     pane_text = await tmux_manager.capture_pane(w.window_id)
     mode = _parse_permission_mode(pane_text or "")
-    await safe_reply(
-        update.message,
-        f"⇧⇥ Mode: *{mode}*\nSend /mode again to cycle to the next mode.",
+    run_in_background(
+        safe_reply(
+            update.message,
+            f"⇧⇥ Mode: *{mode}*\nSend /mode again to cycle to the next mode.",
+        ),
+        "Confirmation",
     )
 
 
@@ -765,13 +838,14 @@ async def usage_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     usage = parse_usage_output(pane_text)
     if usage and usage.parsed_lines:
         text = "\n".join(usage.parsed_lines)
-        await safe_reply(update.message, f"```\n{text}\n```")
+        reply = f"```\n{text}\n```"
     else:
         # Fallback: send raw pane capture trimmed
         trimmed = pane_text.strip()
         if len(trimmed) > 3000:
             trimmed = trimmed[:3000] + "\n... (truncated)"
-        await safe_reply(update.message, f"```\n{trimmed}\n```")
+        reply = f"```\n{trimmed}\n```"
+    run_in_background(safe_reply(update.message, reply), "Usage")
 
 
 # --- Screenshot keyboard with quick control keys ---
@@ -967,13 +1041,13 @@ async def forward_command_handler(
     logger.info(
         "Forwarding command %s to window %s (user=%d)", cc_slash, display, user.id
     )
-    try:
-        await update.message.chat.send_action(ChatAction.TYPING)
-    except Exception as e:
-        logger.warning("send_action(TYPING) failed, continuing to injection: %s", e)
+    _show_typing(update.message.chat, thread_id)
     success, message = await session_manager.send_to_window(wid, cc_slash)
     if success:
-        await safe_reply(update.message, f"⚡ [{display}] Sent: {cc_slash}")
+        run_in_background(
+            safe_reply(update.message, f"⚡ [{display}] Sent: {cc_slash}"),
+            "Confirmation",
+        )
         # If /clear command was sent, clear the session association
         # so we can detect the new session after first message
         if cc_slash.strip().lower() == "/clear":
@@ -1067,12 +1141,22 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     # Download the highest-resolution photo
     photo = update.message.photo[-1]
-    tg_file = await photo.get_file()
 
     # Save to ~/.ccbot/images/<timestamp>_<file_unique_id>.jpg
     filename = f"{int(time.time())}_{photo.file_unique_id}.jpg"
     file_path = _IMAGES_DIR / filename
-    await tg_file.download_to_drive(file_path)
+
+    async def download_photo() -> None:
+        await (await photo.get_file()).download_to_drive(file_path)
+
+    try:
+        await retry_transient(download_photo, "Photo download")
+    except (OSError, TelegramError) as e:
+        logger.warning("Photo download failed: %s", e)
+        await safe_reply(
+            update.message, "⚠ The photo could not be downloaded. Please send it again."
+        )
+        return
 
     # Build the message to send to Claude Code
     caption = update.message.caption or ""
@@ -1081,10 +1165,7 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     else:
         text_to_send = f"(image attached: {file_path})"
 
-    try:
-        await update.message.chat.send_action(ChatAction.TYPING)
-    except Exception as e:
-        logger.warning("send_action(TYPING) failed, continuing to injection: %s", e)
+    _show_typing(update.message.chat, thread_id)
     clear_status_msg_info(route_id, thread_id)
 
     # The download took time; check the window again right before typing.
@@ -1096,7 +1177,9 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     # Confirm to user
-    await safe_reply(update.message, "📷 Image sent to Claude Code.")
+    run_in_background(
+        safe_reply(update.message, "📷 Image sent to Claude Code."), "Confirmation"
+    )
 
 
 async def voice_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1160,8 +1243,20 @@ async def voice_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     # Download voice as in-memory bytes
-    voice_file = await update.message.voice.get_file()
-    ogg_data = bytes(await voice_file.download_as_bytearray())
+    voice = update.message.voice
+
+    async def download_voice() -> bytes:
+        return bytes(await (await voice.get_file()).download_as_bytearray())
+
+    try:
+        ogg_data = await retry_transient(download_voice, "Voice download")
+    except TelegramError as e:
+        logger.warning("Voice download failed: %s", e)
+        await safe_reply(
+            update.message,
+            "⚠ The voice message could not be downloaded. Please send it again.",
+        )
+        return
 
     # Transcribe
     try:
@@ -1174,10 +1269,7 @@ async def voice_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await safe_reply(update.message, f"⚠ Transcription failed: {e}")
         return
 
-    try:
-        await update.message.chat.send_action(ChatAction.TYPING)
-    except Exception as e:
-        logger.warning("send_action(TYPING) failed, continuing to injection: %s", e)
+    _show_typing(update.message.chat, thread_id)
     clear_status_msg_info(route_id, thread_id)
 
     # Download and transcription took time; check the window again.
@@ -1188,7 +1280,7 @@ async def voice_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await safe_reply(update.message, f"❌ {message}")
         return
 
-    await safe_reply(update.message, f'🎤 "{text}"')
+    run_in_background(safe_reply(update.message, f'🎤 "{text}"'), "Confirmation")
 
 
 # Active bash capture tasks: (user_id, thread_id) → asyncio.Task
@@ -1213,8 +1305,9 @@ async def _capture_bash_output(
     """Background task: capture ``!`` bash command output from tmux pane.
 
     Sends the first captured output as a new message, then edits it
-    in-place as more output appears.  Stops after 30 s or when cancelled
-    (e.g. user sends a new message, which pushes content down).
+    in-place as more output appears.  Stops after 30 looks at the pane, one
+    per second plus the time Telegram takes, or when cancelled (e.g. user
+    sends a new message, which pushes content down).
     """
     try:
         # Wait for the command to start producing output
@@ -1246,41 +1339,63 @@ async def _capture_bash_output(
                 output = "… " + output[-3800:]
 
             if msg_id is None:
-                # First capture — send a new message
-                sent = await send_with_fallback(
-                    bot,
-                    chat_id,
-                    output,
-                    message_thread_id=thread_id,
-                )
-                if sent:
+                # First capture — send a new message. Same rules as for Claude's
+                # output: it appears nowhere else, so wait until the connection
+                # is back, but limit the copies.
+                try:
+                    sent = await send_with_fallback(
+                        bot, chat_id, output, **output_policy(thread_id)
+                    )
+                except RetryAfter as e:
+                    logger.warning("Bash output has to wait: %s", e)
+                    last_output = ""
+                else:
+                    if sent is None:
+                        logger.error("Gave up on bash output for thread %d", thread_id)
+                        return
                     msg_id = sent.message_id
             else:
-                # Subsequent captures — edit in place
+                # Subsequent captures — edit in place. One attempt only: after a
+                # network error the next pass edits again with fresh output.
                 try:
-                    await bot.edit_message_text(
+                    await edit_with_fallback(
+                        bot.edit_message_text,
+                        output,
+                        retry_delays=(),
                         chat_id=chat_id,
                         message_id=msg_id,
-                        text=convert_markdown(output),
-                        parse_mode="MarkdownV2",
-                        link_preview_options=NO_LINK_PREVIEW,
                     )
-                except Exception:
-                    try:
-                        await bot.edit_message_text(
-                            chat_id=chat_id,
-                            message_id=msg_id,
-                            text=output,
-                            link_preview_options=NO_LINK_PREVIEW,
-                        )
-                    except Exception:
-                        pass
+                except Exception as e:
+                    logger.warning("Failed to edit bash output %d: %s", msg_id, e)
+                    if isinstance(e, RetryAfter) or is_transient_network_error(e):
+                        # Forces that edit even if the output stays the same
+                        last_output = ""
 
             await asyncio.sleep(1.0)
     except asyncio.CancelledError:
         return
     finally:
         _bash_capture_tasks.pop((user_id, thread_id), None)
+
+
+async def _send_first_picker(
+    message: Message,
+    topic_data: dict | None,
+    text: str,
+    keyboard: InlineKeyboardMarkup,
+) -> None:
+    """Reply with the picker that starts a topic's setup.
+
+    If the send fails, the user may or may not see the picker. Its buttons keep
+    working, but the next message starts the setup again instead of being
+    refused because of a picker that is not there.
+    """
+    try:
+        await safe_reply(message, text, reply_markup=keyboard)
+    except Exception:
+        if topic_data is not None:
+            topic_data[PICKER_UNSEEN_KEY] = True
+        raise
 
 
 async def text_handler(
@@ -1328,10 +1443,12 @@ async def text_handler(
         if not await _ensure_fixed_topic_window(update, context):
             return
 
-    # In a shared topic, a message from someone other than the person who
-    # opened the setup pickers replaces that setup instead of being refused.
+    # A message replaces the running setup, instead of being refused, if the
+    # user may never have seen the picker, or, in a shared topic, if it comes
+    # from someone other than the person who opened the setup pickers.
+    picker_unseen = bool(topic_data and topic_data.pop(PICKER_UNSEEN_KEY, False))
     if (
-        config.chat_scoped_topics
+        (config.chat_scoped_topics or picker_unseen)
         and topic_data
         and topic_data.get(STATE_KEY)
         in (
@@ -1340,12 +1457,13 @@ async def text_handler(
             STATE_SELECTING_SESSION,
             STATE_SELECTING_PERMISSION,
         )
-        and topic_data.get("_pending_user_id") not in (None, user.id)
+        and (picker_unseen or topic_data.get("_pending_user_id") not in (None, user.id))
     ):
         logger.info(
-            "Clearing setup started by another user (user=%d, thread=%s)",
+            "Starting the setup again (user=%d, thread=%s, picker not delivered: %s)",
             user.id,
             thread_id,
+            picker_unseen,
         )
         clear_browse_state(topic_data)
         clear_window_picker_state(topic_data)
@@ -1434,9 +1552,13 @@ async def text_handler(
 
     wid = session_manager.get_window_for_thread(route_id, thread_id)
     if wid is None:
-        # Unbound topic — check for unbound windows first
-        all_windows = await tmux_manager.list_windows()
-        bound_ids = {wid for _, _, wid in session_manager.iter_thread_bindings()}
+        # Unbound topic — check for unbound windows first. Under the lock, so a
+        # window another topic is just creating is not offered here.
+        async with _setup_lock:
+            all_windows = await tmux_manager.list_windows()
+            bound_ids = _starting_windows | {
+                wid for _, _, wid in session_manager.iter_thread_bindings()
+            }
         unbound = [
             (w.window_id, w.window_name, w.cwd)
             for w in all_windows
@@ -1465,7 +1587,7 @@ async def text_handler(
                 topic_data["_pending_thread_id"] = thread_id
                 topic_data["_pending_thread_text"] = text
                 topic_data["_pending_user_id"] = user.id
-            await safe_reply(update.message, msg_text, reply_markup=keyboard)
+            await _send_first_picker(update.message, topic_data, msg_text, keyboard)
             return
 
         # No unbound windows — show directory browser to create a new session
@@ -1484,7 +1606,7 @@ async def text_handler(
             topic_data["_pending_thread_id"] = thread_id
             topic_data["_pending_thread_text"] = text
             topic_data["_pending_user_id"] = user.id
-        await safe_reply(update.message, msg_text, reply_markup=keyboard)
+        await _send_first_picker(update.message, topic_data, msg_text, keyboard)
         return
 
     # Bound topic — forward to bound window
@@ -1513,15 +1635,10 @@ async def text_handler(
     if await hold_if_off_screen(update.message, wid):
         return
 
-    # Cosmetic / outbound-Telegram steps below must NEVER abort the handler
-    # before the message is injected into tmux. On flaky networks the "typing…"
-    # indicator (send_action) and status enqueue time out (telegram.error.TimedOut);
-    # since the update offset has already advanced, Telegram won't redeliver, so
-    # any exception here silently drops the user's message and forces a resend.
-    try:
-        await update.message.chat.send_action(ChatAction.TYPING)
-    except Exception as e:
-        logger.warning("send_action(TYPING) failed, continuing to injection: %s", e)
+    # Nothing between here and send_to_window may wait for Telegram: the update
+    # offset has already advanced, so Telegram won't redeliver, and an exception
+    # or a hanging call would lose or delay the user's message.
+    _show_typing(update.message.chat, thread_id)
     try:
         await enqueue_status_update(
             context.bot, route_id, wid, None, thread_id=thread_id
@@ -1534,8 +1651,6 @@ async def text_handler(
 
     # Check for pending interactive UI before sending text.
     # This catches UIs (permission prompts, etc.) that status polling might have missed.
-    # capture_pane is a local tmux call, but handle_interactive_ui hits the network —
-    # isolate the whole block so a failure can't prevent the injection below.
     pane_text: str | None = None
     try:
         pane_text = await tmux_manager.capture_pane(w.window_id)
@@ -1552,27 +1667,20 @@ async def text_handler(
         and pane_text
         and is_bypass_warning(pane_text)
     ):
-        try:
-            await handle_interactive_ui(context.bot, route_id, wid, thread_id)
-        except Exception as e:
-            logger.warning("Could not show the Bypass warning controls: %s", e)
+        enqueue_prompt(context.bot, route_id, wid, thread_id)
         await safe_reply(update.message, BYPASS_WARNING_NOTICE)
         return
-    try:
-        if pane_text and is_interactive_ui(pane_text):
-            # UI detected — show it to user, then send text (acts as Enter)
-            logger.info(
-                "Detected pending interactive UI before sending text (user=%d, thread=%s)",
-                user.id,
-                thread_id,
-            )
-            await handle_interactive_ui(context.bot, route_id, wid, thread_id)
-            # Small delay to let UI render in Telegram before text arrives
-            await asyncio.sleep(0.3)
-    except Exception as e:
-        logger.warning("interactive-UI precheck failed, continuing to injection: %s", e)
+    if pane_text and is_interactive_ui(pane_text):
+        # UI detected — show it to the user if the text below (acts as Enter)
+        # does not answer it
+        logger.info(
+            "Detected pending interactive UI before sending text (user=%d, thread=%s)",
+            user.id,
+            thread_id,
+        )
+        enqueue_prompt(context.bot, route_id, wid, thread_id)
 
-    # The steps above await the network and tmux; check the window again
+    # The steps above await tmux; check the window again
     # right before typing (no tmux calls for windows without a bg job).
     if await hold_if_off_screen(update.message, wid, reattach_shell=False):
         return
@@ -1593,7 +1701,7 @@ async def text_handler(
     interactive_window = get_interactive_window(route_id, thread_id)
     if interactive_window and interactive_window == wid:
         await asyncio.sleep(0.2)
-        await handle_interactive_ui(context.bot, route_id, wid, thread_id)
+        enqueue_prompt(context.bot, route_id, wid, thread_id)
 
 
 async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1606,7 +1714,9 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await safe_reply(message, "Please send files in a named topic.")
         return
     try:
-        path = await receive_attachment(message, chat.id, thread_id)
+        path = await retry_transient(
+            lambda: receive_attachment(message, chat.id, thread_id), "File download"
+        )
     except (OSError, ValueError, TelegramError) as exc:
         logger.warning("File download failed (%s)", type(exc).__name__)
         await safe_reply(
@@ -1691,8 +1801,6 @@ async def _begin_window_creation(
         )
         return
 
-    from telegram import CallbackQuery, User
-
     assert isinstance(query, CallbackQuery)
     assert isinstance(user, User)
 
@@ -1701,7 +1809,7 @@ async def _begin_window_creation(
         pending_thread_id = tid if tid not in (None, 1) else None
     topic_data = get_topic_data(context, pending_thread_id)
     if topic_data is None:
-        await query.answer("Open this control in its original topic", show_alert=True)
+        _answer(query, "Open this control in its original topic", show_alert=True)
         return
     route_id = conversation_id(
         user.id, query.message.chat.id if query.message else None
@@ -1711,7 +1819,7 @@ async def _begin_window_creation(
         and pending_thread_id is not None
         and session_manager.get_window_for_thread(route_id, pending_thread_id)
     ):
-        await query.answer("This topic already has a session", show_alert=True)
+        _answer(query, "This topic already has a session", show_alert=True)
         return
 
     token = secrets.token_hex(4)
@@ -1728,61 +1836,43 @@ async def _begin_window_creation(
     # _pending_thread_id/_pending_thread_text stay until the choice is made.
     text, keyboard = build_permission_picker(selected_path, token, resume_summary)
     await safe_edit(query, text, reply_markup=keyboard)
-    await query.answer()
+    _answer(query)
 
 
-async def _create_and_bind_window(
-    query: object,
-    context: ContextTypes.DEFAULT_TYPE,
-    user: object,
+async def _launch_window(
+    route_id: int,
+    user_id: int,
     selected_path: str,
     pending_thread_id: int | None,
-    resume_session_id: str | None = None,
-    skip_permissions: bool = False,
-    pending_text: str | None = None,
-    pending_user_id: int | None = None,
-) -> None:
-    """Create a tmux window, bind it to a topic, and forward pending text.
+    resume_session_id: str | None,
+    skip_permissions: bool,
+) -> tuple[bool, str, str, str, bool]:
+    """Create a window, wait for its SessionStart hook, and bind it.
 
-    Reached through _begin_window_creation, directly or after the permission
-    picker. skip_permissions launches Claude in Bypass mode and is recorded
-    on the window state so /recover relaunches the same way. pending_text and
-    pending_user_id are snapshotted by the caller before its first await;
-    topic data is never re-read for the text after the awaits below.
+    Returns (success, message, window name, window ID, whether the hook
+    reported in time).
     """
-    from telegram import CallbackQuery, User
-
-    assert isinstance(query, CallbackQuery)
-    assert isinstance(user, User)
-
-    route_id = conversation_id(
-        user.id, query.message.chat.id if query.message else None
-    )
-    topic_data = get_topic_data(context, pending_thread_id)
-    if (
-        config.chat_scoped_topics
-        and pending_thread_id is not None
-        and session_manager.get_window_for_thread(route_id, pending_thread_id)
-    ):
-        await query.answer("This topic already has a session", show_alert=True)
-        return
-
-    success, message, created_wname, created_wid = await tmux_manager.create_window(
-        selected_path,
-        resume_session_id=resume_session_id,
-        skip_permissions=skip_permissions,
-    )
-    if success:
-        logger.info(
-            "Window created: %s (id=%s) at %s (user=%d, thread=%s, resume=%s, mode=%s)",
-            created_wname,
-            created_wid,
+    async with _setup_lock:
+        success, message, created_wname, created_wid = await tmux_manager.create_window(
             selected_path,
-            user.id,
-            pending_thread_id,
-            resume_session_id,
-            "bypass" if skip_permissions else "normal",
+            resume_session_id=resume_session_id,
+            skip_permissions=skip_permissions,
         )
+        if success:
+            _starting_windows.add(created_wid)
+    if not success:
+        return False, message, created_wname, created_wid, False
+    logger.info(
+        "Window created: %s (id=%s) at %s (user=%d, thread=%s, resume=%s, mode=%s)",
+        created_wname,
+        created_wid,
+        selected_path,
+        user_id,
+        pending_thread_id,
+        resume_session_id,
+        "bypass" if skip_permissions else "normal",
+    )
+    try:
         # Wait for Claude Code's SessionStart hook to register in session_map.
         # Resume sessions take longer to start (loading session state), so use
         # a longer timeout to avoid silently dropping messages.
@@ -1839,7 +1929,58 @@ async def _create_and_bind_window(
             session_manager.bind_thread(
                 route_id, pending_thread_id, created_wid, window_name=created_wname
             )
+        return True, message, created_wname, created_wid, hook_ok
+    finally:
+        _starting_windows.discard(created_wid)
 
+
+async def _create_and_bind_window(
+    query: object,
+    context: ContextTypes.DEFAULT_TYPE,
+    user: object,
+    selected_path: str,
+    pending_thread_id: int | None,
+    resume_session_id: str | None = None,
+    skip_permissions: bool = False,
+    pending_text: str | None = None,
+    pending_user_id: int | None = None,
+) -> None:
+    """Create a tmux window, bind it to a topic, and forward pending text.
+
+    Reached through _begin_window_creation, directly or after the permission
+    picker. skip_permissions launches Claude in Bypass mode and is recorded
+    on the window state so /recover relaunches the same way. pending_text and
+    pending_user_id are snapshotted by the caller before its first await;
+    topic data is never re-read for the text after the awaits below.
+    """
+    assert isinstance(query, CallbackQuery)
+    assert isinstance(user, User)
+
+    route_id = conversation_id(
+        user.id, query.message.chat.id if query.message else None
+    )
+    topic_data = get_topic_data(context, pending_thread_id)
+    if (
+        config.chat_scoped_topics
+        and pending_thread_id is not None
+        and session_manager.get_window_for_thread(route_id, pending_thread_id)
+    ):
+        _answer(query, "This topic already has a session", show_alert=True)
+        return
+
+    success, message, created_wname, created_wid, hook_ok = await _launch_window(
+        route_id,
+        user.id,
+        selected_path,
+        pending_thread_id,
+        resume_session_id,
+        skip_permissions,
+    )
+    # The buttons' part is done. Type the first message before telling Telegram
+    # about it, so a slow connection can neither delay nor lose it.
+    _answer(query, "Created" if success else "Failed")
+    if success:
+        if pending_thread_id is not None:
             status = "Resumed" if resume_session_id else "Created"
             mode_line = ""
             if config.permission_choice:
@@ -1848,10 +1989,7 @@ async def _create_and_bind_window(
                     if skip_permissions
                     else "\n\nMode: 🛡 Normal"
                 )
-            await safe_edit(
-                query,
-                f"✅ {message}\n\n{status}. Send messages here.{mode_line}",
-            )
+            summary = f"✅ {message}\n\n{status}. Send messages here.{mode_line}"
 
             # Send the snapshotted pending text, if any
             # Claude's one-time Bypass warning is a "No, exit / Yes, I accept"
@@ -1874,6 +2012,7 @@ async def _create_and_bind_window(
                 _release_pending(
                     topic_data, pending_thread_id, pending_text, pending_user_id
                 )
+                await safe_edit(query, summary)
                 sent = await safe_send(
                     context.bot,
                     session_manager.resolve_chat_id(route_id, pending_thread_id),
@@ -1898,6 +2037,7 @@ async def _create_and_bind_window(
                     created_wid,
                     pending_text,
                 )
+                run_in_background(safe_edit(query, summary), "Setup summary")
                 if not send_ok:
                     logger.warning("Failed to forward pending text: %s", send_msg)
                     resolved_chat = session_manager.resolve_chat_id(
@@ -1913,6 +2053,7 @@ async def _create_and_bind_window(
                 _release_pending(
                     topic_data, pending_thread_id, pending_text, pending_user_id
                 )
+                await safe_edit(query, summary)
         else:
             # Should not happen in topic-only mode, but handle gracefully
             await safe_edit(query, f"✅ {message}")
@@ -1922,10 +2063,89 @@ async def _create_and_bind_window(
             _release_pending(
                 topic_data, pending_thread_id, pending_text, pending_user_id
             )
-    await query.answer("Created" if success else "Failed")
 
 
 # --- Callback query handler ---
+
+
+# Prompt button prefix -> (tmux key, text shown when the button is answered)
+_PROMPT_KEYS: dict[str, tuple[str, str | None]] = {
+    CB_ASK_UP: ("Up", None),
+    CB_ASK_DOWN: ("Down", None),
+    CB_ASK_LEFT: ("Left", None),
+    CB_ASK_RIGHT: ("Right", None),
+    CB_ASK_ESC: ("Escape", "⎋ Esc"),
+    CB_ASK_ENTER: ("Enter", "⏎ Enter"),
+    CB_ASK_SPACE: ("Space", "␣ Space"),
+    CB_ASK_TAB: ("Tab", "⇥ Tab"),
+}
+
+# Screenshot messages being updated: (chat_id, message_id) -> True when another
+# update was asked for in the meantime
+_screenshot_updates: dict[tuple[int, int], bool] = {}
+
+
+def _refresh_screenshot(query: CallbackQuery, window_id: str) -> None:
+    """Replace the screenshot of a message without holding back the next key.
+
+    Only one upload per message runs at a time. Requests that arrive meanwhile
+    lead to one more update with the pane as it is then.
+    """
+    if query.message is None:
+        return
+    key = (query.message.chat.id, query.message.message_id)
+    if key in _screenshot_updates:
+        _screenshot_updates[key] = True
+        return
+    _screenshot_updates[key] = True
+
+    async def refresh() -> None:
+        try:
+            while _screenshot_updates[key]:
+                _screenshot_updates[key] = False
+                text = await tmux_manager.capture_pane(window_id, with_ansi=True)
+                if not text:
+                    return
+                png_bytes = await text_to_image(text, with_ansi=True)
+                try:
+                    await query.edit_message_media(
+                        media=InputMediaDocument(
+                            media=io.BytesIO(png_bytes), filename="screenshot.png"
+                        ),
+                        reply_markup=_build_screenshot_keyboard(window_id),
+                    )
+                except TelegramError as e:
+                    # Often just an unchanged screenshot
+                    logger.info("Could not refresh screenshot: %s", e)
+        finally:
+            del _screenshot_updates[key]
+
+    run_in_background(refresh(), "Screenshot refresh")
+
+
+async def _bind_picked_window(
+    route_id: int, thread_id: int, window_id: str
+) -> tuple[str, str]:
+    """Bind an existing window to a topic. Returns (display name, refusal)."""
+    async with _setup_lock:
+        if window_id in _starting_windows or any(
+            wid == window_id for _, _, wid in session_manager.iter_thread_bindings()
+        ):
+            return "", "This window is already bound to a topic."
+        w = await tmux_manager.find_window_by_id(window_id)
+        if not w:
+            display = session_manager.get_display_name(window_id)
+            return "", f"Window '{display}' no longer exists"
+        if session_manager.is_recovery_window(w.recovery_token):
+            return "", "This window is reserved for another topic's recovery."
+        # CCBot cannot tell how an existing window was launched; record Normal
+        # so a recycled window ID never carries a stale Bypass mode.
+        if window_id in session_manager.window_states:
+            session_manager.window_states[window_id].skip_permissions = False
+        session_manager.bind_thread(
+            route_id, thread_id, window_id, window_name=w.window_name
+        )
+        return w.window_name, ""
 
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1935,16 +2155,17 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     user = update.effective_user
     if not user or not is_user_allowed(user.id):
-        await query.answer("Not authorized")
+        _answer(query, "Not authorized")
         return
 
     if config.chat_scoped_topics and not update.effective_chat:
-        await query.answer("Open this control in its original topic", show_alert=True)
+        _answer(query, "Open this control in its original topic", show_alert=True)
         return
 
     data = query.data
     if config.fixed_workdir and data.startswith(("db:", "wb:", "rs:", CB_PERM_PREFIX)):
-        await query.answer(
+        _answer(
+            query,
             "This bot uses a fixed workspace. Send a message in the topic to continue.",
             show_alert=True,
         )
@@ -1971,8 +2192,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         and topic_data is not None
         and topic_data.get("_pending_user_id") not in (None, user.id)
     ):
-        await query.answer(SETUP_OWNER_ONLY, show_alert=True)
+        _answer(query, SETUP_OWNER_ONLY, show_alert=True)
         return
+    if data.startswith(("db:", "rs:", "wb:")) and topic_data is not None:
+        topic_data.pop(PICKER_UNSEEN_KEY, None)  # The picker did arrive
 
     # History: older/newer pagination
     # Format: hp:<page>:<window_id>:<start>:<end> or hn:<page>:<window_id>:<start>:<end>
@@ -1993,7 +2216,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 window_id = ":".join(parts[1:-2])
             offset = int(offset_str)
         except (ValueError, IndexError):
-            await query.answer("Invalid data")
+            _answer(query, "Invalid data")
             return
 
         w = await tmux_manager.find_window_by_id(window_id)
@@ -2010,20 +2233,20 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             )
         else:
             await safe_edit(query, "Window no longer exists.")
-        await query.answer("Page updated")
+        _answer(query, "Page updated")
 
     # Directory browser handlers
     elif data.startswith(CB_DIR_SELECT):
         # Validate: callback must come from the same topic that started browsing
         pending_tid = topic_data.get("_pending_thread_id") if topic_data else None
         if pending_tid is not None and _get_thread_id(update) != pending_tid:
-            await query.answer("Stale browser (topic mismatch)", show_alert=True)
+            _answer(query, "Stale browser (topic mismatch)", show_alert=True)
             return
         # callback_data contains index, not dir name (to avoid 64-byte limit)
         try:
             idx = int(data[len(CB_DIR_SELECT) :])
         except ValueError:
-            await query.answer("Invalid data")
+            _answer(query, "Invalid data")
             return
 
         # Look up dir name from cached subdirs
@@ -2031,9 +2254,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             topic_data.get(BROWSE_DIRS_KEY, []) if topic_data else []
         )
         if idx < 0 or idx >= len(cached_dirs):
-            await query.answer(
-                "Directory list changed, please refresh", show_alert=True
-            )
+            _answer(query, "Directory list changed, please refresh", show_alert=True)
             return
         subdir_name = cached_dirs[idx]
 
@@ -2046,7 +2267,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         new_path = (Path(current_path) / subdir_name).resolve()
 
         if not new_path.exists() or not new_path.is_dir():
-            await query.answer("Directory not found", show_alert=True)
+            _answer(query, "Directory not found", show_alert=True)
             return
 
         new_path_str = str(new_path)
@@ -2058,12 +2279,12 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         if topic_data is not None:
             topic_data[BROWSE_DIRS_KEY] = subdirs
         await safe_edit(query, msg_text, reply_markup=keyboard)
-        await query.answer()
+        _answer(query)
 
     elif data == CB_DIR_UP:
         pending_tid = topic_data.get("_pending_thread_id") if topic_data else None
         if pending_tid is not None and _get_thread_id(update) != pending_tid:
-            await query.answer("Stale browser (topic mismatch)", show_alert=True)
+            _answer(query, "Stale browser (topic mismatch)", show_alert=True)
             return
         default_path = str(Path.cwd())
         current_path = (
@@ -2084,17 +2305,17 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         if topic_data is not None:
             topic_data[BROWSE_DIRS_KEY] = subdirs
         await safe_edit(query, msg_text, reply_markup=keyboard)
-        await query.answer()
+        _answer(query)
 
     elif data.startswith(CB_DIR_PAGE):
         pending_tid = topic_data.get("_pending_thread_id") if topic_data else None
         if pending_tid is not None and _get_thread_id(update) != pending_tid:
-            await query.answer("Stale browser (topic mismatch)", show_alert=True)
+            _answer(query, "Stale browser (topic mismatch)", show_alert=True)
             return
         try:
             pg = int(data[len(CB_DIR_PAGE) :])
         except ValueError:
-            await query.answer("Invalid data")
+            _answer(query, "Invalid data")
             return
         default_path = str(Path.cwd())
         current_path = (
@@ -2109,7 +2330,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         if topic_data is not None:
             topic_data[BROWSE_DIRS_KEY] = subdirs
         await safe_edit(query, msg_text, reply_markup=keyboard)
-        await query.answer()
+        _answer(query)
 
     elif data == CB_DIR_CONFIRM:
         # Check if this was initiated from a thread bind flow
@@ -2125,7 +2346,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 topic_data.pop("_pending_thread_id", None)
                 topic_data.pop("_pending_thread_text", None)
                 topic_data.pop("_pending_user_id", None)
-            await query.answer("Stale browser (topic mismatch)", show_alert=True)
+            _answer(query, "Stale browser (topic mismatch)", show_alert=True)
             return
 
         # A second tap (or an old browser) must not fall back to another
@@ -2136,7 +2357,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             or topic_data.get(STATE_KEY) != STATE_BROWSING_DIRECTORY
             or not selected_path
         ):
-            await query.answer(CHOICE_EXPIRED, show_alert=True)
+            _answer(query, CHOICE_EXPIRED, show_alert=True)
             return
 
         snap_text, snap_user = _snapshot_pending(topic_data)
@@ -2152,7 +2373,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 topic_data["_selected_path"] = selected_path
             text, keyboard = build_session_picker(sessions)
             await safe_edit(query, text, reply_markup=keyboard)
-            await query.answer()
+            _answer(query)
             return
 
         # No existing sessions — create new window (after the mode step if on)
@@ -2169,7 +2390,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     elif data == CB_DIR_CANCEL:
         pending_tid = topic_data.get("_pending_thread_id") if topic_data else None
         if pending_tid is not None and _get_thread_id(update) != pending_tid:
-            await query.answer("Stale browser (topic mismatch)", show_alert=True)
+            _answer(query, "Stale browser (topic mismatch)", show_alert=True)
             return
         clear_browse_state(topic_data)
         if topic_data is not None:
@@ -2177,7 +2398,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             topic_data.pop("_pending_thread_text", None)
             topic_data.pop("_pending_user_id", None)
         await safe_edit(query, "Cancelled")
-        await query.answer("Cancelled")
+        _answer(query, "Cancelled")
 
     # Permission mode picker (CCBOT_PERMISSION_CHOICE): pm:<n|b|x>:<token>
     elif data.startswith(CB_PERM_PREFIX):
@@ -2192,11 +2413,11 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             or topic_data.get(STATE_KEY) != STATE_SELECTING_PERMISSION
             or pending.get("token") != token
         ):
-            await query.answer(CHOICE_EXPIRED, show_alert=True)
+            _answer(query, CHOICE_EXPIRED, show_alert=True)
             return
         pending_tid = pending.get("thread_id")
         if pending_tid is not None and cb_thread_id != pending_tid:
-            await query.answer("Stale picker (topic mismatch)", show_alert=True)
+            _answer(query, "Stale picker (topic mismatch)", show_alert=True)
             return
         if choice == "x":
             clear_permission_picker_state(topic_data)
@@ -2204,13 +2425,13 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             topic_data.pop("_pending_thread_text", None)
             topic_data.pop("_pending_user_id", None)
             await safe_edit(query, "Cancelled")
-            await query.answer("Cancelled")
+            _answer(query, "Cancelled")
             return
         if pending.get("user_id") != user.id:
-            await query.answer(SETUP_OWNER_ONLY, show_alert=True)
+            _answer(query, SETUP_OWNER_ONLY, show_alert=True)
             return
         if choice not in ("n", "b"):
-            await query.answer("Invalid data")
+            _answer(query, "Invalid data")
             return
         clear_permission_picker_state(topic_data)
         await _create_and_bind_window(
@@ -2233,12 +2454,12 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         if pending_tid is None:
             pending_tid = _get_thread_id(update)
         if pending_tid is not None and _get_thread_id(update) != pending_tid:
-            await query.answer("Stale picker (topic mismatch)", show_alert=True)
+            _answer(query, "Stale picker (topic mismatch)", show_alert=True)
             return
         try:
             idx = int(data[len(CB_SESSION_SELECT) :])
         except ValueError:
-            await query.answer("Invalid data")
+            _answer(query, "Invalid data")
             return
 
         selected_path = topic_data.get("_selected_path") if topic_data else None
@@ -2247,11 +2468,11 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             or topic_data.get(STATE_KEY) != STATE_SELECTING_SESSION
             or not selected_path
         ):
-            await query.answer(CHOICE_EXPIRED, show_alert=True)
+            _answer(query, CHOICE_EXPIRED, show_alert=True)
             return
         cached_sessions = topic_data.get(SESSIONS_KEY, [])
         if idx < 0 or idx >= len(cached_sessions):
-            await query.answer("Session not found")
+            _answer(query, "Session not found")
             return
 
         session = cached_sessions[idx]
@@ -2277,7 +2498,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         if pending_tid is None:
             pending_tid = _get_thread_id(update)
         if pending_tid is not None and _get_thread_id(update) != pending_tid:
-            await query.answer("Stale picker (topic mismatch)", show_alert=True)
+            _answer(query, "Stale picker (topic mismatch)", show_alert=True)
             return
         selected_path = topic_data.get("_selected_path") if topic_data else None
         if (
@@ -2285,7 +2506,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             or topic_data.get(STATE_KEY) != STATE_SELECTING_SESSION
             or not selected_path
         ):
-            await query.answer(CHOICE_EXPIRED, show_alert=True)
+            _answer(query, CHOICE_EXPIRED, show_alert=True)
             return
         snap_text, snap_user = _snapshot_pending(topic_data)
         clear_session_picker_state(topic_data)
@@ -2305,7 +2526,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     elif data == CB_SESSION_CANCEL:
         pending_tid = topic_data.get("_pending_thread_id") if topic_data else None
         if pending_tid is not None and _get_thread_id(update) != pending_tid:
-            await query.answer("Stale picker (topic mismatch)", show_alert=True)
+            _answer(query, "Stale picker (topic mismatch)", show_alert=True)
             return
         clear_session_picker_state(topic_data)
         if topic_data is not None:
@@ -2314,72 +2535,43 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             topic_data.pop("_pending_user_id", None)
             topic_data.pop("_selected_path", None)
         await safe_edit(query, "Cancelled")
-        await query.answer("Cancelled")
+        _answer(query, "Cancelled")
 
     # Window picker: bind existing window
     elif data.startswith(CB_WIN_BIND):
         pending_tid = topic_data.get("_pending_thread_id") if topic_data else None
         if pending_tid is not None and _get_thread_id(update) != pending_tid:
-            await query.answer("Stale picker (topic mismatch)", show_alert=True)
+            _answer(query, "Stale picker (topic mismatch)", show_alert=True)
             return
         try:
             idx = int(data[len(CB_WIN_BIND) :])
         except ValueError:
-            await query.answer("Invalid data")
+            _answer(query, "Invalid data")
             return
 
         cached_windows: list[str] = (
             topic_data.get(UNBOUND_WINDOWS_KEY, []) if topic_data else []
         )
         if idx < 0 or idx >= len(cached_windows):
-            await query.answer("Window list changed, please retry", show_alert=True)
+            _answer(query, "Window list changed, please retry", show_alert=True)
             return
         selected_wid = cached_windows[idx]
-        if any(
-            wid == selected_wid for _, _, wid in session_manager.iter_thread_bindings()
-        ):
-            await query.answer(
-                "This window is already bound to a topic.", show_alert=True
-            )
-            return
-
-        # Verify window still exists
-        w = await tmux_manager.find_window_by_id(selected_wid)
-        if not w:
-            display = session_manager.get_display_name(selected_wid)
-            await query.answer(f"Window '{display}' no longer exists", show_alert=True)
-            return
-        if session_manager.is_recovery_window(w.recovery_token):
-            await query.answer(
-                "This window is reserved for another topic's recovery.", show_alert=True
-            )
-            return
-
         thread_id = _get_thread_id(update)
         if thread_id is None:
-            await query.answer("Not in a topic", show_alert=True)
+            _answer(query, "Not in a topic", show_alert=True)
             return
-
         if config.chat_scoped_topics and session_manager.get_window_for_thread(
             route_id, thread_id
         ):
-            await query.answer("This topic already has a session", show_alert=True)
+            _answer(query, "This topic already has a session", show_alert=True)
             return
 
-        display = w.window_name
+        display, refusal = await _bind_picked_window(route_id, thread_id, selected_wid)
+        if refusal:
+            _answer(query, refusal, show_alert=True)
+            return
         clear_window_picker_state(topic_data)
-        # CCBot cannot tell how an existing window was launched; record Normal
-        # so a recycled window ID never carries a stale Bypass mode.
-        if selected_wid in session_manager.window_states:
-            session_manager.window_states[selected_wid].skip_permissions = False
-        session_manager.bind_thread(
-            route_id, thread_id, selected_wid, window_name=display
-        )
-
-        await safe_edit(
-            query,
-            f"✅ Bound to window `{display}`",
-        )
+        _answer(query, "Bound")
 
         # Forward pending text if any
         pending_text = topic_data.get("_pending_thread_text") if topic_data else None
@@ -2391,12 +2583,15 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         if pending_text:
             held, notice = await guard_window(selected_wid)
             if notice:
-                await safe_send(
-                    context.bot,
-                    session_manager.resolve_chat_id(route_id, thread_id),
-                    notice,
-                    message_thread_id=thread_id,
-                    reply_markup=reattach_keyboard(selected_wid) if held else None,
+                run_in_background(
+                    safe_send(
+                        context.bot,
+                        session_manager.resolve_chat_id(route_id, thread_id),
+                        notice,
+                        message_thread_id=thread_id,
+                        reply_markup=reattach_keyboard(selected_wid) if held else None,
+                    ),
+                    "Reattach note",
                 )
         if pending_text and not held:
             send_ok, send_msg = await session_manager.send_to_window(
@@ -2411,13 +2606,16 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                     f"❌ Failed to send pending message: {send_msg}",
                     message_thread_id=thread_id,
                 )
-        await query.answer("Bound")
+        # Last, so that a slow connection cannot delay the text above
+        run_in_background(
+            safe_edit(query, f"✅ Bound to window `{display}`"), "Setup summary"
+        )
 
     # Window picker: new session → transition to directory browser
     elif data == CB_WIN_NEW:
         pending_tid = topic_data.get("_pending_thread_id") if topic_data else None
         if pending_tid is not None and _get_thread_id(update) != pending_tid:
-            await query.answer("Stale picker (topic mismatch)", show_alert=True)
+            _answer(query, "Stale picker (topic mismatch)", show_alert=True)
             return
         # Preserve pending thread info, clear only picker state
         clear_window_picker_state(topic_data)
@@ -2429,13 +2627,13 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             topic_data[BROWSE_PAGE_KEY] = 0
             topic_data[BROWSE_DIRS_KEY] = subdirs
         await safe_edit(query, msg_text, reply_markup=keyboard)
-        await query.answer()
+        _answer(query)
 
     # Window picker: cancel
     elif data == CB_WIN_CANCEL:
         pending_tid = topic_data.get("_pending_thread_id") if topic_data else None
         if pending_tid is not None and _get_thread_id(update) != pending_tid:
-            await query.answer("Stale picker (topic mismatch)", show_alert=True)
+            _answer(query, "Stale picker (topic mismatch)", show_alert=True)
             return
         clear_window_picker_state(topic_data)
         if topic_data is not None:
@@ -2443,143 +2641,49 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             topic_data.pop("_pending_thread_text", None)
             topic_data.pop("_pending_user_id", None)
         await safe_edit(query, "Cancelled")
-        await query.answer("Cancelled")
+        _answer(query, "Cancelled")
 
     # Screenshot: Refresh
     elif data.startswith(CB_SCREENSHOT_REFRESH):
         window_id = data[len(CB_SCREENSHOT_REFRESH) :]
         w = await tmux_manager.find_window_by_id(window_id)
         if not w:
-            await query.answer("Window no longer exists", show_alert=True)
+            _answer(query, "Window no longer exists", show_alert=True)
             return
 
         text = await tmux_manager.capture_pane(w.window_id, with_ansi=True)
         if not text:
-            await query.answer("Failed to capture pane", show_alert=True)
+            _answer(query, "Failed to capture pane", show_alert=True)
             return
 
-        png_bytes = await text_to_image(text, with_ansi=True)
-        keyboard = _build_screenshot_keyboard(window_id)
-        try:
-            await query.edit_message_media(
-                media=InputMediaDocument(
-                    media=io.BytesIO(png_bytes), filename="screenshot.png"
-                ),
-                reply_markup=keyboard,
-            )
-            await query.answer("Refreshed")
-        except Exception as e:
-            logger.error(f"Failed to refresh screenshot: {e}")
-            await query.answer("Failed to refresh", show_alert=True)
+        _answer(query, "Refreshed")
+        _refresh_screenshot(query, window_id)
 
     elif data == "noop":
-        await query.answer()
+        _answer(query)
 
-    # Interactive UI: Up arrow
-    elif data.startswith(CB_ASK_UP):
-        window_id = data[len(CB_ASK_UP) :]
-        thread_id = _get_thread_id(update)
-        w = await tmux_manager.find_window_by_id(window_id)
-        if w:
-            await tmux_manager.send_keys(w.window_id, "Up", enter=False, literal=False)
-            await asyncio.sleep(0.5)
-            await handle_interactive_ui(context.bot, route_id, window_id, thread_id)
-        await query.answer()
-
-    # Interactive UI: Down arrow
-    elif data.startswith(CB_ASK_DOWN):
-        window_id = data[len(CB_ASK_DOWN) :]
-        thread_id = _get_thread_id(update)
+    # Interactive UI: control keys
+    elif data.startswith(tuple(_PROMPT_KEYS)):
+        prefix = next(p for p in _PROMPT_KEYS if data.startswith(p))
+        tmux_key, label = _PROMPT_KEYS[prefix]
+        window_id = data[len(prefix) :]
         w = await tmux_manager.find_window_by_id(window_id)
         if w:
             await tmux_manager.send_keys(
-                w.window_id, "Down", enter=False, literal=False
+                w.window_id, tmux_key, enter=False, literal=False
             )
+        _answer(query, label)
+        if w and prefix == CB_ASK_ESC:
+            await clear_interactive_msg(route_id, context.bot, cb_thread_id)
+        elif w:
             await asyncio.sleep(0.5)
-            await handle_interactive_ui(context.bot, route_id, window_id, thread_id)
-        await query.answer()
-
-    # Interactive UI: Left arrow
-    elif data.startswith(CB_ASK_LEFT):
-        window_id = data[len(CB_ASK_LEFT) :]
-        thread_id = _get_thread_id(update)
-        w = await tmux_manager.find_window_by_id(window_id)
-        if w:
-            await tmux_manager.send_keys(
-                w.window_id, "Left", enter=False, literal=False
-            )
-            await asyncio.sleep(0.5)
-            await handle_interactive_ui(context.bot, route_id, window_id, thread_id)
-        await query.answer()
-
-    # Interactive UI: Right arrow
-    elif data.startswith(CB_ASK_RIGHT):
-        window_id = data[len(CB_ASK_RIGHT) :]
-        thread_id = _get_thread_id(update)
-        w = await tmux_manager.find_window_by_id(window_id)
-        if w:
-            await tmux_manager.send_keys(
-                w.window_id, "Right", enter=False, literal=False
-            )
-            await asyncio.sleep(0.5)
-            await handle_interactive_ui(context.bot, route_id, window_id, thread_id)
-        await query.answer()
-
-    # Interactive UI: Escape
-    elif data.startswith(CB_ASK_ESC):
-        window_id = data[len(CB_ASK_ESC) :]
-        thread_id = _get_thread_id(update)
-        w = await tmux_manager.find_window_by_id(window_id)
-        if w:
-            await tmux_manager.send_keys(
-                w.window_id, "Escape", enter=False, literal=False
-            )
-            await clear_interactive_msg(route_id, context.bot, thread_id)
-        await query.answer("⎋ Esc")
-
-    # Interactive UI: Enter
-    elif data.startswith(CB_ASK_ENTER):
-        window_id = data[len(CB_ASK_ENTER) :]
-        thread_id = _get_thread_id(update)
-        w = await tmux_manager.find_window_by_id(window_id)
-        if w:
-            await tmux_manager.send_keys(
-                w.window_id, "Enter", enter=False, literal=False
-            )
-            await asyncio.sleep(0.5)
-            await handle_interactive_ui(context.bot, route_id, window_id, thread_id)
-        await query.answer("⏎ Enter")
-
-    # Interactive UI: Space
-    elif data.startswith(CB_ASK_SPACE):
-        window_id = data[len(CB_ASK_SPACE) :]
-        thread_id = _get_thread_id(update)
-        w = await tmux_manager.find_window_by_id(window_id)
-        if w:
-            await tmux_manager.send_keys(
-                w.window_id, "Space", enter=False, literal=False
-            )
-            await asyncio.sleep(0.5)
-            await handle_interactive_ui(context.bot, route_id, window_id, thread_id)
-        await query.answer("␣ Space")
-
-    # Interactive UI: Tab
-    elif data.startswith(CB_ASK_TAB):
-        window_id = data[len(CB_ASK_TAB) :]
-        thread_id = _get_thread_id(update)
-        w = await tmux_manager.find_window_by_id(window_id)
-        if w:
-            await tmux_manager.send_keys(w.window_id, "Tab", enter=False, literal=False)
-            await asyncio.sleep(0.5)
-            await handle_interactive_ui(context.bot, route_id, window_id, thread_id)
-        await query.answer("⇥ Tab")
+            enqueue_prompt(context.bot, route_id, window_id, cb_thread_id)
 
     # Interactive UI: refresh display
     elif data.startswith(CB_ASK_REFRESH):
         window_id = data[len(CB_ASK_REFRESH) :]
-        thread_id = _get_thread_id(update)
-        await handle_interactive_ui(context.bot, route_id, window_id, thread_id)
-        await query.answer("🔄")
+        enqueue_prompt(context.bot, route_id, window_id, cb_thread_id)
+        _answer(query, "🔄")
 
     # Background session viewer: reopen the job in the bound window
     elif data.startswith(CB_BG_REATTACH):
@@ -2590,43 +2694,30 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         rest = data[len(CB_KEYS_PREFIX) :]
         colon_idx = rest.find(":")
         if colon_idx < 0:
-            await query.answer("Invalid data")
+            _answer(query, "Invalid data")
             return
         key_id = rest[:colon_idx]
         window_id = rest[colon_idx + 1 :]
 
         key_info = _KEYS_SEND_MAP.get(key_id)
         if not key_info:
-            await query.answer("Unknown key")
+            _answer(query, "Unknown key")
             return
 
         tmux_key, enter, literal = key_info
         w = await tmux_manager.find_window_by_id(window_id)
         if not w:
-            await query.answer("Window not found", show_alert=True)
+            _answer(query, "Window not found", show_alert=True)
             return
 
         await tmux_manager.send_keys(
             w.window_id, tmux_key, enter=enter, literal=literal
         )
-        await query.answer(_KEY_LABELS.get(key_id, key_id))
+        _answer(query, _KEY_LABELS.get(key_id, key_id))
 
         # Refresh screenshot after key press
         await asyncio.sleep(0.5)
-        text = await tmux_manager.capture_pane(w.window_id, with_ansi=True)
-        if text:
-            png_bytes = await text_to_image(text, with_ansi=True)
-            keyboard = _build_screenshot_keyboard(window_id)
-            try:
-                await query.edit_message_media(
-                    media=InputMediaDocument(
-                        media=io.BytesIO(png_bytes),
-                        filename="screenshot.png",
-                    ),
-                    reply_markup=keyboard,
-                )
-            except Exception:
-                pass  # Screenshot unchanged or message too old
+        _refresh_screenshot(query, window_id)
 
 
 # --- Streaming response / notifications ---
@@ -2635,8 +2726,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 async def handle_new_message(msg: NewMessage, bot: Bot) -> None:
     """Handle a new assistant message — enqueue for sequential processing.
 
-    Messages are queued per-user to ensure status messages always appear last.
-    Routes via thread_bindings to deliver to the correct topic.
+    Messages are queued per topic to ensure status messages always appear last.
+    Routes via thread_bindings to deliver to the correct topic. Never waits for
+    Telegram, so the session monitor keeps reading while the connection is slow.
     """
     status = "complete" if msg.is_complete else "streaming"
     logger.info(
@@ -2652,50 +2744,48 @@ async def handle_new_message(msg: NewMessage, bot: Bot) -> None:
         return
 
     for user_id, wid, thread_id in active_users:
-        # Handle interactive tools specially - capture terminal and send UI
-        if msg.tool_name in INTERACTIVE_TOOL_NAMES and msg.content_type == "tool_use":
-            # Mark interactive mode BEFORE sleeping so polling skips this window
-            set_interactive_mode(user_id, wid, thread_id)
-            # Flush pending messages (e.g. plan content) before sending interactive UI
-            queue = get_message_queue(user_id)
-            if queue:
-                await queue.join()
-            # Wait briefly for Claude Code to render the question UI
-            await asyncio.sleep(0.3)
-            handled = await handle_interactive_ui(bot, user_id, wid, thread_id)
-            if handled:
-                # Update user's read offset
-                session = await session_manager.resolve_session_for_window(wid)
-                if session and session.file_path:
-                    try:
-                        file_size = Path(session.file_path).stat().st_size
-                        session_manager.update_user_window_offset(
-                            user_id, wid, file_size
-                        )
-                    except OSError:
-                        pass
-                continue  # Don't send the normal tool_use message
-            else:
-                # UI not rendered — clear the early-set mode
-                clear_interactive_mode(user_id, thread_id)
-
-        # Any non-interactive message means the interaction is complete — delete the UI message
-        if get_interactive_msg_id(user_id, thread_id):
-            await clear_interactive_msg(user_id, bot, thread_id)
-
         # Skip tool call notifications when CCBOT_SHOW_TOOL_CALLS=false
-        if not config.show_tool_calls and msg.content_type in (
+        hidden = not config.show_tool_calls and msg.content_type in (
             "tool_use",
             "tool_result",
-        ):
+        )
+        parts = (
+            []
+            if hidden
+            else build_response_parts(
+                msg.text,
+                msg.is_complete,
+                msg.content_type,
+                msg.role,
+            )
+        )
+
+        # New output often means the interaction is complete
+        await drop_outdated_prompt(bot, user_id, thread_id)
+
+        # Interactive tools: show the terminal prompt with buttons, or the
+        # normal tool message if there is none on screen
+        if msg.tool_name in INTERACTIVE_TOOL_NAMES and msg.content_type == "tool_use":
+            enqueue_prompt(
+                bot,
+                user_id,
+                wid,
+                thread_id,
+                fallback=MessageTask(
+                    task_type="content",
+                    window_id=wid,
+                    parts=parts,
+                    tool_use_id=msg.tool_use_id,
+                    content_type=msg.content_type,
+                    thread_id=thread_id,
+                ),
+                receipt=msg.receipt,
+            )
+            await _mark_as_read(user_id, wid)
             continue
 
-        parts = build_response_parts(
-            msg.text,
-            msg.is_complete,
-            msg.content_type,
-            msg.role,
-        )
+        if hidden:
+            continue
 
         if msg.is_complete:
             # Enqueue content message task
@@ -2711,27 +2801,34 @@ async def handle_new_message(msg: NewMessage, bot: Bot) -> None:
                 text=msg.text,
                 thread_id=thread_id,
                 image_data=msg.image_data,
+                receipt=msg.receipt,
             )
+            await _mark_as_read(user_id, wid)
 
-            # Update user's read offset to current file position
-            # This marks these messages as "read" for this user
-            session = await session_manager.resolve_session_for_window(wid)
-            if session and session.file_path:
-                try:
-                    file_size = Path(session.file_path).stat().st_size
-                    session_manager.update_user_window_offset(user_id, wid, file_size)
-                except OSError:
-                    pass
+
+async def _mark_as_read(user_id: int, window_id: str) -> None:
+    """Move the user's read offset to the end of the window's transcript."""
+    session = await session_manager.resolve_session_for_window(window_id)
+    if session and session.file_path:
+        try:
+            file_size = Path(session.file_path).stat().st_size
+            session_manager.update_user_window_offset(user_id, window_id, file_size)
+        except OSError:
+            pass
 
 
 # --- App lifecycle ---
 
 
 async def post_init(application: Application) -> None:
-    global session_monitor, _status_poll_task
+    global session_monitor
 
     try:
-        await _register_bot_commands(application)
+        await asyncio.wait_for(
+            _register_bot_commands(application), COMMAND_MENU_TIMEOUT
+        )
+    except TimeoutError:
+        logger.warning("Registering bot commands took too long, continuing")
     except TelegramError as e:
         # The command menu is cosmetic and a failed update keeps the previous
         # one, so a flaky connection must not abort startup and restart-loop
@@ -2765,8 +2862,13 @@ async def post_init(application: Application) -> None:
     session_monitor = monitor
     logger.info("Session monitor started")
 
-    # Start status polling task
-    _status_poll_task = asyncio.create_task(status_poll_loop(application.bot))
+    # Start status polling and topic probes
+    _poll_tasks.extend(
+        (
+            asyncio.create_task(status_poll_loop(application.bot)),
+            asyncio.create_task(topic_probe_loop(application.bot)),
+        )
+    )
     logger.info("Status polling task started")
 
 
@@ -2803,38 +2905,67 @@ async def _register_bot_commands(application: Application) -> None:
     )
 
 
-async def post_shutdown(application: Application) -> None:
-    global _status_poll_task
-
-    # Stop status polling
-    if _status_poll_task:
-        _status_poll_task.cancel()
-        try:
-            await _status_poll_task
-        except asyncio.CancelledError:
-            pass
-        _status_poll_task = None
-        logger.info("Status polling stopped")
-
-    # Stop all queue workers
-    await shutdown_workers()
-
+async def _stop_reading() -> None:
+    """Stop everything that produces new work for the queues."""
+    tasks = [*_poll_tasks, *_bash_capture_tasks.values()]
+    _poll_tasks.clear()
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
     if session_monitor:
         session_monitor.stop()
-        logger.info("Session monitor stopped")
 
+
+async def post_stop(application: Application) -> None:
+    """Deliver what is queued while the HTTP client is still open.
+
+    Output that does not make it is read again at the next start, because its
+    receipts keep the saved read offset back.
+    """
+    await _stop_reading()
+    await drain_queues(STOP_DRAIN_TIMEOUT)
+    await shutdown_workers()
+    await wait_background(STOP_BACKGROUND_TIMEOUT)
+    if session_monitor:
+        session_monitor.state.save()
+
+
+async def post_shutdown(application: Application) -> None:
+    """Release everything else; repeats post_stop, which PTB may have skipped."""
+    await _stop_reading()
+    await shutdown_workers()
+    await wait_background(0)
+    if session_monitor:
+        session_monitor.state.save()
     await close_transcribe_client()
 
 
+async def _on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log connection problems in one line; everything else with a traceback."""
+    error = context.error
+    if error is None:
+        return
+    if isinstance(error, RetryAfter) or is_transient_network_error(error):
+        logger.warning("Telegram call failed: %s", error)
+    else:
+        logger.error("Unhandled error in a handler", exc_info=error)
+
+
 def create_bot() -> Application:
+    request, get_updates_request = build_requests()
     application = (
         Application.builder()
         .token(config.telegram_bot_token)
+        .request(request)
+        .get_updates_request(get_updates_request)
         .rate_limiter(AIORateLimiter(max_retries=5))
+        .concurrent_updates(TopicUpdateProcessor())
         .post_init(post_init)
+        .post_stop(post_stop)
         .post_shutdown(post_shutdown)
         .build()
     )
+    application.add_error_handler(_on_error)
 
     application.add_handler(TypeHandler(Update, ignore_general_topic), group=-3)
     application.add_handler(TypeHandler(Update, enforce_topic_owner), group=-2)

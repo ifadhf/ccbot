@@ -10,6 +10,7 @@ from telegram.ext import ExtBot
 
 import ccbot.bot as bot_module
 from ccbot.config import Config, config
+from ccbot.handlers.message_sender import wait_background
 from ccbot.session import SessionManager
 
 
@@ -57,7 +58,7 @@ async def fixed_app(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "allowed_users", {111, 222})
     monkeypatch.setattr(config, "state_file", tmp_path / "state.json")
     monkeypatch.setattr(config, "telegram_bot_token", "123456:test-token")
-    monkeypatch.setattr(bot_module, "_fixed_workspace_lock", asyncio.Lock())
+    monkeypatch.setattr(bot_module, "_setup_lock", asyncio.Lock())
     manager = SessionManager()
     monkeypatch.setattr(bot_module, "session_manager", manager)
     windows = {}
@@ -136,6 +137,7 @@ async def test_creation_immediately_binds_and_first_message_uses_same_session(
     await app.process_update(Update.de_json(payload("text"), app.bot))
     bot_module.tmux_manager.create_window.assert_awaited_once()
     manager.send_to_window.assert_awaited_once_with("@1", "Task pertama")
+    await wait_background(1)
     assert "@owner" in bot_module.safe_reply.call_args.args[1]
 
 
@@ -233,6 +235,7 @@ async def test_old_picker_buttons_cannot_override_fixed_folder(fixed_app, data):
     }
     await app.process_update(Update.de_json(update, app.bot))
     assert len(windows) == 1
+    await wait_background(1)
     assert "fixed workspace" in app.bot.answer_callback_query.call_args.kwargs["text"]
 
 

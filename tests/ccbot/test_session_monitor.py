@@ -1,5 +1,6 @@
 """Unit tests for SessionMonitor JSONL reading and offset handling."""
 
+import asyncio
 import json
 import time
 from datetime import UTC, datetime
@@ -253,3 +254,43 @@ class TestNewSessionStart:
 
         assert find_start_offset(path, 150.0) == old_entry_end
         assert find_start_offset(path, 50.0) == 0
+
+    @pytest.mark.asyncio
+    async def test_broken_transcript_does_not_lose_other_output(
+        self, monitor, write, monkeypatch
+    ):
+        self.session_map.update({"@1": "good", "@2": "bad"})
+        assert await self._poll(monitor) == []
+        write("good", (time.time(), "from good"))
+        write("bad", (time.time(), "from bad"))
+        read = monitor._read_new_lines
+
+        async def read_or_fail(session, file_path):
+            if session.session_id == "bad":
+                raise ValueError("broken")
+            return await read(session, file_path)
+
+        monkeypatch.setattr(monitor, "_read_new_lines", read_or_fail)
+        assert await self._poll(monitor) == ["from good"]
+
+    @pytest.mark.asyncio
+    async def test_stop_between_reading_and_delivery_rewinds(
+        self, monitor, write, monkeypatch
+    ):
+        self.session_map["@1"] = "s"
+        write("s", (time.time(), "one"))
+        await monitor._detect_and_cleanup_changes()
+        reading = asyncio.Event()
+
+        async def hang(session_id, entries):
+            reading.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(monitor, "_follow_continuations", hang)
+        task = asyncio.create_task(monitor.check_for_updates({"s"}))
+        await reading.wait()
+        assert monitor.state.get_session("s").last_byte_offset > 0
+        task.cancel()
+        monitor.stop()
+        saved = json.loads(monitor.state.state_file.read_text())
+        assert saved["tracked_sessions"]["s"]["last_byte_offset"] == 0

@@ -29,7 +29,6 @@ def shared(monkeypatch, tmp_path):
     monkeypatch.setattr(bot_module, "safe_edit", AsyncMock())
     monkeypatch.setattr(bot_module, "enqueue_status_update", AsyncMock())
     monkeypatch.setattr(bot_module, "get_interactive_window", lambda *args: None)
-    monkeypatch.setattr(bot_module, "get_interactive_msg_id", lambda *args: None)
     monkeypatch.setattr(bot_module, "clear_topic_state", AsyncMock())
     monkeypatch.setattr(
         bot_module.tmux_manager,

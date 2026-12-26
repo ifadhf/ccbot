@@ -32,7 +32,7 @@ from ..session import WindowState, session_manager
 from ..terminal_parser import is_agent_view
 from ..tmux_manager import tmux_manager
 from .callback_data import CB_BG_REATTACH
-from .message_sender import safe_edit, safe_reply
+from .message_sender import run_in_background, safe_edit, safe_reply
 
 logger = logging.getLogger(__name__)
 
@@ -178,7 +178,8 @@ async def hold_if_off_screen(
         await safe_reply(message, notice, reply_markup=reattach_keyboard(window_id))
         return True
     if notice:
-        await safe_reply(message, notice)
+        # The caller types next; that must not wait for Telegram
+        run_in_background(safe_reply(message, notice), "Reattach note")
     return False
 
 
@@ -265,9 +266,12 @@ async def handle_reattach_callback(
         else None
     )
     if not window_id or bound != window_id:
-        await query.answer("This control belongs to another session.", show_alert=True)
+        run_in_background(
+            query.answer("This control belongs to another session.", show_alert=True),
+            "Button answer",
+        )
         return
-    await query.answer("Reattaching…")
+    run_in_background(query.answer("Reattaching…"), "Button answer")
     result = await reattach(window_id)
     if result.ok:
         await safe_edit(

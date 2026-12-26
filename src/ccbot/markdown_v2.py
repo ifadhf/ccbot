@@ -9,11 +9,18 @@ Key function: convert_markdown(text) → MarkdownV2 string.
 """
 
 import re
+from collections.abc import Iterable
+from typing import Any
 
 import mistletoe
+from mistletoe import block_token, span_token
 from mistletoe.block_token import BlockCode, remove_token
-from telegramify_markdown import _update_block, escape_latex
-from telegramify_markdown.render import TelegramMarkdownRenderer
+from mistletoe.markdown_renderer import BlankLine, Fragment, LinkReferenceDefinition
+from telegramify_markdown import escape_latex
+from telegramify_markdown.render import (
+    TelegramMarkdownRenderer,
+    validate_telegram_emoji,
+)
 
 from .transcript_parser import TranscriptParser
 
@@ -22,7 +29,8 @@ _TABLE_SEP_RE = re.compile(r"^[\s|:\-]+$")
 
 def _split_table_row(line: str) -> list[str]:
     """Split a table row by pipes, respecting escaped pipes (\\|)."""
-    content = line.strip().strip("|")
+    # Drop only the outer pipes: "|| A |" starts with an empty cell
+    content = line.strip().removeprefix("|").removesuffix("|")
     cells = re.split(r"(?<!\\)\|", content)
     return [cell.strip().replace("\\|", "|") for cell in cells]
 
@@ -32,7 +40,8 @@ def convert_markdown_tables(text: str) -> str:
 
     Telegram has no table rendering. This converts each row into a card
     with **Header**: value pairs, separated by horizontal lines — similar
-    to how Claude Code renders tables in narrow terminals.
+    to how Claude Code renders tables in narrow terminals. A cell whose
+    header is empty (usually the row label) is shown without a key.
 
     Skips tables inside code blocks.
     """
@@ -63,7 +72,11 @@ def convert_markdown_tables(text: str) -> str:
             and stripped.endswith("|")
             and "|" in stripped[1:-1]
         ):
-            headers = _split_table_row(stripped)
+            # Headers are made bold below, so drop bold markers they already have
+            headers = [
+                re.sub(r"^\*\*([^*]+)\*\*$", r"\1", cell)
+                for cell in _split_table_row(stripped)
+            ]
 
             # Next line must be separator (---|---|---)
             if i + 1 < len(lines):
@@ -86,10 +99,13 @@ def convert_markdown_tables(text: str) -> str:
                         card_lines: list[str] = []
                         for j, header in enumerate(headers):
                             value = row[j] if j < len(row) else ""
-                            if value:
-                                card_lines.append(f"**{header}**: {value}")
-                            else:
-                                card_lines.append(f"**{header}**: —")
+                            if header:
+                                card_lines.append(f"**{header}**: {value or '—'}")
+                            elif value:
+                                # Bold, unless the value has its own asterisks
+                                card_lines.append(
+                                    value if "*" in value else f"**{value}**"
+                                )
                         cards.append("\n".join(card_lines))
 
                     result.append(f"\n{separator}\n".join(cards))
@@ -153,10 +169,113 @@ def _render_expandable_quote(m: re.Match[str]) -> str:
     return "\n".join(built) + "||"
 
 
+def _escape_tokens(token: Any) -> None:
+    """Escape the text of all leaf tokens in place.
+
+    Replaces telegramify_markdown's _update_block. Its escape_markdown() runs a
+    second pass that removes one backslash where the source has a backslash
+    before a special character. That leaves the character unescaped, or escapes
+    the closing backtick of a code span.
+    """
+    if getattr(token, "children", None):
+        for child in token.children:
+            _escape_tokens(child)
+    elif isinstance(token, block_token.ThematicBreak):
+        token.line = "————————"
+    elif isinstance(token, (LinkReferenceDefinition, BlankLine)):
+        pass
+    elif hasattr(token, "content"):
+        token.content = _escape_mdv2(token.content)
+
+
+class _Renderer(TelegramMarkdownRenderer):
+    """TelegramMarkdownRenderer with fixes for output Telegram rejects or shows raw.
+
+    Token text is already escaped by _escape_tokens() when these methods run.
+    """
+
+    _list_depth = 0
+    _in_link = False
+
+    def make_fragments(self, tokens: Iterable[Any]) -> Iterable[Fragment]:
+        """Keep two italic markers apart, since "__" means underline.
+
+        Telegram ignores "\\r" between them. Literal underscores are escaped,
+        so a bare "_" fragment is always an italic marker.
+        """
+        previous = ""
+        for fragment in super().make_fragments(tokens):
+            if previous == fragment.text == "_":
+                yield Fragment("\r")
+            yield fragment
+            previous = fragment.text
+
+    def render_heading(
+        self, token: block_token.Heading, max_line_length: int
+    ) -> Iterable[str]:
+        """Drop the optional closing "#" run, which would be sent unescaped."""
+        token.closing_sequence = ""
+        return super().render_heading(token, max_line_length)
+
+    def render_fenced_code_block(
+        self, token: Any, max_line_length: int
+    ) -> Iterable[str]:
+        """Always use three backticks, the only code block MarkdownV2 has."""
+        token.delimiter = "```"
+        return super().render_fenced_code_block(token, max_line_length)
+
+    def render_list_item(
+        self, token: block_token.ListItem, max_line_length: int
+    ) -> Iterable[str]:
+        self._list_depth += 1
+        try:
+            return list(super().render_list_item(token, max_line_length))
+        finally:
+            self._list_depth -= 1
+
+    def render_quote(
+        self, token: block_token.Quote, max_line_length: int
+    ) -> Iterable[str]:
+        """Use a plain bar inside lists: ">" is only valid at the line start."""
+        if not self._list_depth:
+            return super().render_quote(token, max_line_length)
+        children: Any = token.children
+        lines = self.blocks_to_lines(children, max_line_length=max_line_length)
+        return self.prefix_lines(list(lines) or [""], "│ ")
+
+    def render_inline_code(self, token: span_token.InlineCode) -> Iterable[Fragment]:
+        """Replace a double-backtick delimiter, which MarkdownV2 does not have.
+
+        Triple backticks are left to the library, which renders them as a block.
+        Inside a link the code is plain text: Telegram does not allow both on the
+        same characters and would drop the link.
+        """
+        if self._in_link:
+            return self.make_fragments(token.children or ())
+        if len(token.delimiter) not in (1, 3):
+            token.delimiter = "`"
+            token.padding = ""
+        return super().render_inline_code(token)
+
+    def render_link_or_image(
+        self, token: span_token.SpanToken, target: str
+    ) -> Iterable[Fragment]:
+        """Render the link text once; the library escapes its formatting again."""
+        if validate_telegram_emoji(target):
+            return super().render_link_or_image(token, target)
+        outer, self._in_link = self._in_link, True
+        try:
+            text = "".join(f.text for f in self.make_fragments(token.children or ()))
+        finally:
+            self._in_link = outer
+        url = re.sub(r"([)\\])", r"\\\1", target)
+        return [Fragment(f"[{text}]({url})")]
+
+
 def _markdownify(text: str) -> str:
     """Custom markdownify with our rendering rules.
 
-    Wraps TelegramMarkdownRenderer directly (instead of calling
+    Uses our TelegramMarkdownRenderer subclass directly (instead of calling
     telegramify_markdown.markdownify) so we can tweak token rules
     inside the context manager — reset_tokens() in __exit__ would
     otherwise undo any module-level changes.
@@ -164,11 +283,11 @@ def _markdownify(text: str) -> str:
     Custom rules:
       - Disable indented code blocks (only fenced ``` blocks are code).
     """
-    with TelegramMarkdownRenderer(normalize_whitespace=False) as renderer:
+    with _Renderer(normalize_whitespace=False) as renderer:
         remove_token(BlockCode)
         content = escape_latex(text)
         document = mistletoe.Document(content)
-        _update_block(document)
+        _escape_tokens(document)
         return renderer.render(document)
 
 

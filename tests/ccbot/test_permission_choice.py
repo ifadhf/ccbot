@@ -435,7 +435,7 @@ async def test_second_tap_after_creation_is_expired(perm):
 
 @pytest.mark.asyncio
 async def test_choice_from_other_topic_rejected(perm, monkeypatch):
-    # Per-user picker state (chat scoping off) is shared across topics.
+    # Picker state is per topic, also with chat scoping off.
     monkeypatch.setattr(config, "chat_scoped_topics", False)
     perm.manager.thread_bindings.clear()
     context = make_context()
@@ -443,7 +443,8 @@ async def test_choice_from_other_topic_rejected(perm, monkeypatch):
     update = make_callback(f"{CB_PERM_BYPASS}{token}", thread_id=43)
     await bot_module.callback_handler(update, context)
     perm.create.assert_not_awaited()
-    assert "topic mismatch" in alert_text(update)
+    assert "expired" in alert_text(update)
+    assert topic(context)[PERM_PENDING_KEY]["token"] == token
 
 
 @pytest.mark.asyncio
@@ -694,11 +695,11 @@ async def test_message_during_bypass_warning_is_not_forwarded(perm, monkeypatch)
         AsyncMock(return_value=SimpleNamespace(window_id="@5")),
     )
     bot_module.tmux_manager.capture_pane.return_value = BYPASS_WARNING_PANE
-    show_ui = AsyncMock()
-    monkeypatch.setattr(bot_module, "handle_interactive_ui", show_ui)
+    show_ui = MagicMock()
+    monkeypatch.setattr(bot_module, "enqueue_prompt", show_ui)
     await bot_module.text_handler(make_message_update(text="second"), make_context())
     perm.manager.send_to_window.assert_not_awaited()
-    show_ui.assert_awaited_once()
+    show_ui.assert_called_once()
     assert "accept Bypass Permissions mode" in bot_module.safe_reply.call_args.args[1]
 
 
@@ -769,8 +770,8 @@ def bound_window(perm, monkeypatch):
         "find_window_by_id",
         AsyncMock(return_value=SimpleNamespace(window_id="@5")),
     )
-    show_ui = AsyncMock()
-    monkeypatch.setattr(bot_module, "handle_interactive_ui", show_ui)
+    show_ui = MagicMock()
+    monkeypatch.setattr(bot_module, "enqueue_prompt", show_ui)
     return show_ui
 
 

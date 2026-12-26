@@ -311,7 +311,7 @@ async def test_reattach_button_for_another_window_is_refused(env):
     update = make_callback("bg:ra:@12")
     await bot_module.callback_handler(update, make_context())
     assert env.events == []
-    update.callback_query.answer.assert_awaited_once()
+    update.callback_query.answer.assert_called_once()
     assert update.callback_query.answer.call_args.kwargs.get("show_alert") is True
 
 

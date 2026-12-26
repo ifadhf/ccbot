@@ -12,7 +12,7 @@
 │  - Create sessions via directory browser in unbound topics         │
 │  - Tool use → tool result: edit message in-place                   │
 │  - Interactive UI: AskUserQuestion / ExitPlanMode / Permission     │
-│  - Per-user message queue + worker (merge, rate limit)             │
+│  - Per-topic message queue + worker (merge, rate limit)            │
 │  - MarkdownV2 output with auto fallback to plain text              │
 ├──────────────────────┬──────────────────────────────────────────────┤
 │  markdown_v2.py      │  telegram_sender.py                         │
@@ -79,7 +79,7 @@ Additional modules:
 
 Handler modules (handlers/):
   message_sender.py   ─ safe_reply/safe_edit/safe_send + rate_limit_send
-  message_queue.py    ─ Per-user queue + worker (merge, status dedup)
+  message_queue.py    ─ Per-topic queue + worker (merge, status dedup)
   status_polling.py   ─ Background status line polling (1s interval)
   response_builder.py ─ Response pagination and formatting
   interactive_ui.py   ─ AskUserQuestion / ExitPlanMode / Permission UI

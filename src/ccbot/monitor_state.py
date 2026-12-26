@@ -4,7 +4,10 @@ Persists TrackedSession records (session_id, file_path, last_byte_offset)
 to ~/.ccbot/monitor_state.json so the session monitor can resume
 incremental reading after restarts without re-sending old messages.
 
-Key classes: MonitorState, TrackedSession.
+Output that was read but not delivered yet holds the saved offset back with a
+DeliveryReceipt, so a restart reads it again instead of losing it.
+
+Key classes: MonitorState, TrackedSession, DeliveryReceipt.
 """
 
 import json
@@ -38,6 +41,31 @@ class TrackedSession:
         )
 
 
+class DeliveryReceipt:
+    """Keeps a session's saved offset at or before output still to be delivered.
+
+    It starts with one holder. Everyone who keeps the output for later calls
+    retain(), and every holder calls release() once the output is delivered or
+    given up. Do not release on cancellation: that is what makes the next
+    start read the output again.
+    """
+
+    def __init__(self, state: "MonitorState", session_id: str, offset: int) -> None:
+        self.session_id = session_id
+        self.offset = offset
+        self._state = state
+        self._holders = 1
+
+    def retain(self) -> "DeliveryReceipt":
+        self._holders += 1
+        return self
+
+    def release(self) -> None:
+        self._holders -= 1
+        if self._holders == 0:
+            self._state.drop_receipt(self)
+
+
 @dataclass
 class MonitorState:
     """Persistent state for the session monitor.
@@ -49,6 +77,9 @@ class MonitorState:
     state_file: Path
     tracked_sessions: dict[str, TrackedSession] = field(default_factory=dict)
     _dirty: bool = field(default=False, repr=False)
+    _receipts: set[DeliveryReceipt] = field(
+        default_factory=set, repr=False, compare=False
+    )
 
     def load(self) -> None:
         """Load state from file."""
@@ -70,14 +101,21 @@ class MonitorState:
             self.tracked_sessions = {}
 
     def save(self) -> None:
-        """Save state to file atomically."""
+        """Save state to file atomically.
+
+        A session with undelivered output is saved with the offset where that
+        output begins.
+        """
         from .utils import atomic_write_json
 
-        data = {
-            "tracked_sessions": {
-                k: v.to_dict() for k, v in self.tracked_sessions.items()
-            }
-        }
+        sessions = {k: v.to_dict() for k, v in self.tracked_sessions.items()}
+        for receipt in self._receipts:
+            session = sessions.get(receipt.session_id)
+            if session is not None:
+                session["last_byte_offset"] = min(
+                    session["last_byte_offset"], receipt.offset
+                )
+        data = {"tracked_sessions": sessions}
 
         try:
             atomic_write_json(self.state_file, data)
@@ -87,6 +125,18 @@ class MonitorState:
             )
         except OSError as e:
             logger.error("Failed to save state file: %s", e)
+
+    def hold(self, session_id: str, offset: int) -> DeliveryReceipt:
+        """Keep the saved offset of a session at or before offset."""
+        receipt = DeliveryReceipt(self, session_id, offset)
+        self._receipts.add(receipt)
+        self._dirty = True
+        return receipt
+
+    def drop_receipt(self, receipt: DeliveryReceipt) -> None:
+        """Called by the receipt when its last holder released it."""
+        self._receipts.discard(receipt)
+        self._dirty = True
 
     def get_session(self, session_id: str) -> TrackedSession | None:
         """Get tracked session by ID."""

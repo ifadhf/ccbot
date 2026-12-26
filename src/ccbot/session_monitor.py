@@ -27,7 +27,7 @@ from typing import Any, Callable, Awaitable
 import aiofiles
 
 from .config import config
-from .monitor_state import MonitorState, TrackedSession
+from .monitor_state import DeliveryReceipt, MonitorState, TrackedSession
 from .tmux_manager import tmux_manager
 from .transcript_parser import TranscriptParser
 from .utils import read_cwd_from_jsonl
@@ -93,6 +93,9 @@ class NewMessage:
     role: str = "assistant"  # "user" or "assistant"
     tool_name: str | None = None  # For tool_use messages, the tool name
     image_data: list[tuple[str, bytes]] | None = None  # From tool_result images
+    # Released by the monitor after the callback; whoever queues the message
+    # for later must retain it.
+    receipt: DeliveryReceipt | None = None
 
 
 class SessionMonitor:
@@ -359,6 +362,7 @@ class SessionMonitor:
         for session_info in sessions:
             if session_info.session_id not in active_session_ids:
                 continue
+            batch: DeliveryReceipt | None = None
             try:
                 tracked = self.state.get_session(session_info.session_id)
 
@@ -397,10 +401,15 @@ class SessionMonitor:
                     # File hasn't changed, skip reading
                     continue
 
-                # File changed, read new content from last offset
+                # File changed, read new content from last offset. The batch
+                # receipt covers a stop between reading and the messages below.
+                start = tracked.last_byte_offset
+                batch = self.state.hold(session_info.session_id, start)
                 new_entries = await self._read_new_lines(
                     tracked, session_info.file_path
                 )
+                if tracked.last_byte_offset < start:
+                    start = 0  # The file was truncated and read from the top
                 self._file_mtimes[session_info.session_id] = current_mtime
 
                 if new_entries:
@@ -442,6 +451,7 @@ class SessionMonitor:
                             role=entry.role,
                             tool_name=entry.tool_name,
                             image_data=entry.image_data,
+                            receipt=self.state.hold(session_info.session_id, start),
                         )
                     )
 
@@ -449,6 +459,14 @@ class SessionMonitor:
 
             except OSError as e:
                 logger.debug(f"Error processing session {session_info.session_id}: {e}")
+            except Exception as e:
+                # Messages already collected from other sessions must go out
+                logger.error(
+                    "Error processing session %s: %s", session_info.session_id, e
+                )
+            # Not reached on cancellation, which keeps the offset at the start
+            if batch is not None:
+                batch.release()
 
         self.state.save_if_dirty()
         return new_messages
@@ -632,6 +650,9 @@ class SessionMonitor:
                             await self._message_callback(msg)
                         except Exception as e:
                             logger.error(f"Message callback error: {e}")
+                    # Not reached on cancellation, so the message is read again
+                    if msg.receipt:
+                        msg.receipt.release()
 
             except Exception as e:
                 logger.error(f"Monitor loop error: {e}")

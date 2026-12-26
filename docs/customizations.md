@@ -252,14 +252,36 @@ file from these runtime instructions.
 
 ## Delivery over a flaky connection
 
-When the connection to `api.telegram.org` drops for a few minutes, messages
-are delayed instead of lost:
+Slow answers and timeouts from `api.telegram.org` are treated as normal. After
+a timeout, Telegram may or may not have applied the request, so the bot handles
+three cases differently: never sent, refused, and possibly applied.
 
-- Claude output is retried with backoff for about 8 minutes before it is
-  dropped, and later messages wait behind it in order. Status lines and
-  command replies keep a short retry because they are short-lived or block
-  other updates. A timed-out request may already have reached Telegram, so a
-  retry can occasionally duplicate a message.
+- Timeouts: 10s to connect and 30s for an answer, or 60s for Claude output.
+  Slow and failed calls are logged at most once a minute, without message text
+  or token.
+- Typing into tmux, prompt detection and transcript reading do not wait for
+  Telegram. Incoming updates are processed in order within a topic and in
+  parallel between topics. Each topic has its own output queue, so a slow topic
+  does not hold back another one.
+- Claude output that was never sent is retried until the connection is back.
+  When Telegram may already have it, it is sent at most twice more, so up to
+  three copies can appear. Repeated HTTP 5xx answers end after about 8 minutes.
+  If output is given up, the topic gets one notice that points to `/history`.
+  The first message of a `!` command's output follows the same retry rules, but
+  giving up is only logged.
+- Plain text replaces MarkdownV2 only when Telegram refuses the formatted
+  message or the conversion fails, never because of a timeout. The journal then
+  shows `formatted message rejected`.
+- A prompt with buttons follows earlier output, but overtakes it after 10
+  seconds without a confirmation. It stays visible while newer output is being
+  sent and then moves below it. If a question from Claude cannot be shown and
+  is answered in the terminal, its text is sent once the connection is back.
+- Status lines get one attempt, command replies three. If the first picker of a
+  new topic cannot be delivered, the next message starts the setup again; the
+  first message has to be sent again.
+- Output still queued when the bot stops is read again from the transcript at
+  the next start. After a crash, a few messages can appear twice.
+- Deleted topics are looked for every 5 minutes instead of every minute.
 - The `Stop` and `Notification` hooks hand the notification to a detached
   process and return to Claude Code at once. That process retries for about
   8 minutes and records every attempt in `$CCBOT_DIR/notify.log`.

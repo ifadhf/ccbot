@@ -12,6 +12,7 @@ import ccbot.bot as bot_module
 import ccbot.hook as hook_module
 import ccbot.utils as utils_module
 from ccbot.config import config
+from ccbot.handlers.message_sender import wait_background
 from ccbot.session import SessionManager
 
 
@@ -113,6 +114,7 @@ async def test_other_allowed_user_cannot_operate_topic(owner_app, kind):
     initial = sum(h.await_count for h in handlers.values())
     await app.process_update(Update.de_json(update_payload(kind, user_id=222), app.bot))
     assert sum(h.await_count for h in handlers.values()) == initial
+    await wait_background(1)
     assert reply.await_count == 1
     assert "@owner" in reply.call_args.args[1]
     assert reply.call_args.kwargs["do_quote"] is True
@@ -131,11 +133,13 @@ async def test_creator_is_reserved_until_first_message(owner_app):
     await app.process_update(
         Update.de_json(update_payload(username="renamed"), app.bot)
     )
+    await wait_background(1)
     assert "@renamed" in reply.call_args.args[1]
     assert manager.topic_owners["-10011:42"]["username"] == "renamed"
     await app.process_update(
         Update.de_json(update_payload(username="renamed"), app.bot)
     )
+    await wait_background(1)
     assert reply.await_count == 1
 
 

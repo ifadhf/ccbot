@@ -14,7 +14,7 @@ Key function:
 """
 
 from ..markdown_v2 import convert_markdown_tables
-from ..telegram_sender import split_message
+from ..telegram_sender import split_message, utf16_len
 from ..transcript_parser import TranscriptParser
 
 
@@ -36,9 +36,13 @@ def build_response_parts(
     if role == "user":
         prefix = "👤 "
         separator = ""
-        # User messages are typically short, no special processing needed
         if len(text) > 3000:
             text = text[:3000] + "…"
+        # The send layer expands tables, repeating the headers for every row.
+        # Cut again if that would exceed Telegram's limit.
+        expanded = convert_markdown_tables(text)
+        if utf16_len(expanded) > 3800:
+            text = split_message(expanded, max_length=3000)[0] + "…"
         return [f"{prefix}{text}"]
 
     # Truncate thinking content to keep it compact

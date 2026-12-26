@@ -143,3 +143,46 @@ class TestSaveIfDirty:
         monkeypatch.setattr("ccbot.utils.atomic_write_json", fake_write)
         state.save_if_dirty()
         assert len(saved) == 0
+
+
+class TestDeliveryReceipt:
+    @pytest.fixture
+    def state(self, tmp_path):
+        state = MonitorState(state_file=tmp_path / "state.json")
+        state.update_session(TrackedSession("s1", "/a.jsonl", 500))
+        return state
+
+    def saved(self, state):
+        state.save()
+        data = json.loads(state.state_file.read_text())
+        return data["tracked_sessions"]["s1"]["last_byte_offset"]
+
+    def test_oldest_undelivered_output_decides_the_saved_offset(self, state):
+        first, second = state.hold("s1", 100), state.hold("s1", 300)
+        assert self.saved(state) == 100
+        first.release()
+        assert self.saved(state) == 300
+        second.release()
+        assert self.saved(state) == 500
+        # Reading goes on from the real position meanwhile
+        assert state.get_session("s1").last_byte_offset == 500
+
+    def test_every_holder_has_to_release(self, state):
+        receipt = state.hold("s1", 100)
+        receipt.retain()
+        receipt.release()
+        assert self.saved(state) == 100
+        receipt.release()
+        assert self.saved(state) == 500
+
+    def test_release_is_saved_with_the_next_poll(self, state):
+        receipt = state.hold("s1", 100)
+        state.save()
+        receipt.release()
+        state.save_if_dirty()
+        data = json.loads(state.state_file.read_text())
+        assert data["tracked_sessions"]["s1"]["last_byte_offset"] == 500
+
+    def test_output_of_a_removed_session_is_ignored(self, state):
+        state.hold("gone", 100)
+        assert self.saved(state) == 500
